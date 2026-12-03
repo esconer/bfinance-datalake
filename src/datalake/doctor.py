@@ -540,10 +540,12 @@ class LakeDoctor:
 
             for exch in ("NSE", "BSE"):
                 prefix = f"{exch.lower()}_cm_"
+                prev_year_tail: pd.DataFrame | None = None
                 for pq_path in sorted(eq_dir.glob(f"{prefix}*.parquet")):
                     yr_str = pq_path.stem.split("_")[-1]
                     if not yr_str.isdigit():
                         continue
+                    yr_int = int(yr_str)
                     try:
                         df = read_table_safe(pq_path)
                     except Exception:
@@ -561,15 +563,35 @@ class LakeDoctor:
                             vwap_res["violation_rate"] * 100.0,
                         )
 
+                    # Stitch previous year's final session per symbol so Dec 31 -> Jan 1-2
+                    # corporate-action discontinuities are never missed across yearly partitions.
+                    scan_df = (
+                        pd.concat([prev_year_tail, df], ignore_index=True)
+                        if prev_year_tail is not None and not prev_year_tail.empty
+                        else df
+                    )
                     jumps = unexplained_price_jumps(
-                        df,
+                        scan_df,
                         actions_cache[exch],
                         drop_threshold=drop_threshold,
                         resolver=resolver if exch == "NSE" else None,
                         exchange=exch,
                     )
+                    if not jumps.empty and "Date" in jumps.columns:
+                        jumps = jumps[pd.to_datetime(jumps["Date"], errors="coerce").dt.year == yr_int]
                     if not jumps.empty:
                         jump_frames.append(jumps)
+
+                    if "Date" in df.columns and "Symbol" in df.columns:
+                        tail_df = df.copy()
+                        tail_df["_dt_sort"] = pd.to_datetime(tail_df["Date"], errors="coerce")
+                        prev_year_tail = (
+                            tail_df.dropna(subset=["_dt_sort"])
+                            .sort_values(["Symbol", "_dt_sort"])
+                            .groupby("Symbol", as_index=False)
+                            .tail(1)
+                            .drop(columns=["_dt_sort"])
+                        )
 
         all_jumps = pd.concat(jump_frames, ignore_index=True) if jump_frames else pd.DataFrame()
         likely_missing = int(all_jumps["LikelyMissingAction"].sum()) if not all_jumps.empty else 0

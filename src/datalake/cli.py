@@ -286,7 +286,7 @@ def main() -> None:
     p_p16.add_argument("--end-year", type=int, default=2015)
 
     # 5. seed-cloud
-    p_sc = sub.add_parser("seed-cloud", help="Cloud-native 2008-2015 NSE backfill via Upstox public V2 CDN")
+    p_sc = sub.add_parser("seed-cloud", help="Cloud-native 2000-2015 NSE backfill via Upstox public V3 CDN")
     p_sc.add_argument("--start-year", type=int, default=2008)
     p_sc.add_argument("--end-year", type=int, default=2015)
     p_sc.add_argument("--limit", type=int, default=None)
@@ -314,6 +314,7 @@ def main() -> None:
     p_stg = sub.add_parser("stage-release", help="Optimize Parquet layout, build manifest.json, and stage assets")
     p_stg.add_argument("--staging-dir", default="/tmp/release_assets", help="Output folder for flat release assets")
     p_stg.add_argument("--prev-manifest", default=None, help="Optional previous manifest.json to stage only changed files")
+    p_stg.add_argument("--strict", action="store_true", help="Fail release staging if LakeDoctor flags VWAP anomalies or likely missing corporate actions")
 
     # 10. prune-release (Used by GitHub Actions after gh release upload)
     p_prn = sub.add_parser("prune-release", help="Prune retired Parquet assets and stale archive parts from GitHub Release")
@@ -364,7 +365,7 @@ def main() -> None:
         print("Sync Summary:", stats)
     elif args.cmd == "stage-release":
         prev_m = Path(args.prev_manifest).resolve() if args.prev_manifest else None
-        prepare_release_staging(cfg.root_dir, Path(args.staging_dir).resolve(), previous_manifest_path=prev_m)
+        prepare_release_staging(cfg.root_dir, Path(args.staging_dir).resolve(), previous_manifest_path=prev_m, strict=args.strict)
     elif args.cmd == "prune-release":
         stg_d = Path(args.staging_dir).resolve() if args.staging_dir else None
         prune_retired_release_assets(cfg.root_dir, tag=args.tag, staging_dir=stg_d)

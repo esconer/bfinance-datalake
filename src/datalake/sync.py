@@ -734,6 +734,7 @@ def prepare_release_staging(
     staging_dir: Path,
     previous_manifest_path: Path | None = None,
     tag: str = "datalake-latest",
+    strict: bool = False,
 ) -> dict:
     """
     Run by GitHub Actions before `gh release upload`:
@@ -788,7 +789,20 @@ def prepare_release_staging(
                 [a["file"] for a in q_rep["vwap_anomaly_details"]],
             )
     except Exception as exc:
+        if strict:
+            raise RuntimeError(f"Release staging blocked by --strict quality gate audit error: {exc}") from exc
         logger.debug("[Release Stage] Quality audit skipped: %s", exc)
+        q_rep = None
+
+    if strict and q_rep is not None and (
+        q_rep["vwap_unit_anomalies"] > 0 or q_rep["likely_missing_actions"] > 0
+    ):
+        raise RuntimeError(
+            f"Release staging blocked by --strict quality gate: "
+            f"vwap_unit_anomalies={q_rep['vwap_unit_anomalies']}, "
+            f"likely_missing_actions={q_rep['likely_missing_actions']}, "
+            f"unexplained_price_jumps={q_rep['unexplained_price_jumps']}"
+        )
 
     if staging_dir.exists():
         shutil.rmtree(staging_dir)

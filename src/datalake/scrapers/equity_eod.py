@@ -296,7 +296,7 @@ class EquityEODScraper:
     ) -> None:
         """
         100% Cloud/GitHub-Actions-compatible backfill for 2008–2015 NSE Equities.
-        Chunks requests into 4-year windows (to respect Upstox V2's max range limit)
+        Chunks requests into 10-year windows (to respect Upstox V3's max range limit)
         and filters to EQ-series stocks that were actually listed on or before the window.
         """
         master_path = self.cfg.root_dir / "universe" / "nse_equity_master.parquet"
@@ -345,12 +345,12 @@ class EquityEODScraper:
         if max_symbols:
             records = records[:max_symbols]
 
-        # Upstox daily candles start in 2008; chunk into 4-year windows so range is always <= 4 years
-        eff_start = max(2008, start_year)
+        # Upstox V3 daily candles start in 2000; chunk into 10-year windows
+        eff_start = max(2000, start_year)
         windows: list[tuple[int, int]] = []
         y = eff_start
         while y <= end_year:
-            w_end = min(end_year, y + 3)
+            w_end = min(end_year, y + 9)
             windows.append((y, w_end))
             y = w_end + 1
 
@@ -367,16 +367,26 @@ class EquityEODScraper:
                 if self.state.is_completed("upstox_cloud_seed", key):
                     return key, None, None
                 url = (
-                    f"https://api.upstox.com/v2/historical-candle/NSE_EQ%7C{isin}"
-                    f"/day/{we}-12-31/{ws}-01-01"
+                    f"https://api.upstox.com/v3/historical-candle/NSE_EQ%7C{isin}"
+                    f"/days/1/{we}-12-31/{ws}-01-01"
                 )
                 async with sem:
                     try:
                         resp = await self.http.get(url, headers={"Accept": "application/json"})
                         await asyncio.sleep(0.15)
                         if resp.status_code != 200:
-                            if resp.status_code in (400, 404):
+                            if resp.status_code == 404:
                                 self.state.record("upstox_cloud_seed", key, "HOLIDAY", source_url=url)
+                            elif resp.status_code == 400:
+                                err_codes = [
+                                    str(e.get("errorCode", ""))
+                                    for e in (resp.json().get("errors") or [])
+                                    if isinstance(e, dict)
+                                ] if resp.headers.get("content-type", "").startswith("application/json") else []
+                                if "UDAPI100011" in err_codes:
+                                    self.state.record("upstox_cloud_seed", key, "HOLIDAY", source_url=url)
+                                else:
+                                    logger.warning("[Upstox V3] HTTP 400 for %s (%s): %s", sym, isin, resp.text[:160])
                             return key, None, url
                         candles = resp.json().get("data", {}).get("candles", [])
                         if not candles:

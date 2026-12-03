@@ -624,21 +624,22 @@ class UnifiedLakeEngine:
                 return df
             f_dt = f_dt.loc[df.index]
         df["_f_dt"] = f_dt.fillna(pd.Timestamp("1900-01-01"))
+        df["_pe_dt"] = pd.to_datetime(df["PeriodEnd"], format="mixed", dayfirst=True, errors="coerce")
         if "NatureOfReport" in df.columns and not df.empty:
             is_cons = df["NatureOfReport"].astype(str).str.lower().str.contains("consolidated")
             df["_nat_prio"] = is_cons if consolidated else ~is_cons
             df = (
-                df.sort_values(["PeriodEnd", "PeriodType", "_nat_prio", "_f_dt"])
+                df.sort_values(["_pe_dt", "PeriodEnd", "PeriodType", "_nat_prio", "_f_dt"])
                 .drop_duplicates(subset=["PeriodType", "PeriodEnd"], keep="last")
                 .drop(columns=["_nat_prio", "_f_dt"])
             )
         else:
             df = (
-                df.sort_values(["PeriodEnd", "PeriodType", "_f_dt"])
+                df.sort_values(["_pe_dt", "PeriodEnd", "PeriodType", "_f_dt"])
                 .drop_duplicates(subset=["PeriodType", "PeriodEnd"], keep="last")
                 .drop(columns=["_f_dt"])
             )
-        return df.sort_values("PeriodEnd").reset_index(drop=True)
+        return df.sort_values(["_pe_dt", "PeriodEnd"]).drop(columns=["_pe_dt"]).reset_index(drop=True)
 
     financials = fundamentals
 
@@ -1097,7 +1098,7 @@ class UnifiedLakeEngine:
                         {_fin_col("TotalBorrowings_Cr")}, {_fin_col("TotalCashAndBank_Cr")},
                         ROW_NUMBER() OVER (
                             PARTITION BY Symbol
-                            ORDER BY PeriodEnd DESC,
+                            ORDER BY COALESCE(TRY_CAST(PeriodEnd AS DATE), CAST(TRY_STRPTIME(CAST(PeriodEnd AS VARCHAR), '%d-%m-%Y') AS DATE)) DESC,
                                      CASE WHEN LOWER(CAST(NatureOfReport AS VARCHAR)) LIKE '%consolidated%' THEN 1 ELSE 0 END DESC
                         ) AS bs_rn
                     FROM financials
@@ -1106,16 +1107,16 @@ class UnifiedLakeEngine:
             ),
             ttm_fin AS (
                 SELECT Symbol, PeriodEnd AS FinQuarter,
-                    COUNT(Sales_Cr) OVER (PARTITION BY Symbol ORDER BY PeriodEnd ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) AS q_cnt,
-                    SUM(Sales_Cr) OVER (PARTITION BY Symbol ORDER BY PeriodEnd ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) AS Sales_Cr,
-                    SUM(PBT_Cr) OVER (PARTITION BY Symbol ORDER BY PeriodEnd ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) AS PBT_Cr,
-                    SUM(NetProfit_Cr) OVER (PARTITION BY Symbol ORDER BY PeriodEnd ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) AS NetProfit_Cr,
-                    SUM(BasicEPS_Rs) OVER (PARTITION BY Symbol ORDER BY PeriodEnd ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) AS BasicEPS_Rs,
+                    COUNT(Sales_Cr) OVER (PARTITION BY Symbol ORDER BY COALESCE(TRY_CAST(PeriodEnd AS DATE), CAST(TRY_STRPTIME(CAST(PeriodEnd AS VARCHAR), '%d-%m-%Y') AS DATE)) ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) AS q_cnt,
+                    SUM(Sales_Cr) OVER (PARTITION BY Symbol ORDER BY COALESCE(TRY_CAST(PeriodEnd AS DATE), CAST(TRY_STRPTIME(CAST(PeriodEnd AS VARCHAR), '%d-%m-%Y') AS DATE)) ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) AS Sales_Cr,
+                    SUM(PBT_Cr) OVER (PARTITION BY Symbol ORDER BY COALESCE(TRY_CAST(PeriodEnd AS DATE), CAST(TRY_STRPTIME(CAST(PeriodEnd AS VARCHAR), '%d-%m-%Y') AS DATE)) ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) AS PBT_Cr,
+                    SUM(NetProfit_Cr) OVER (PARTITION BY Symbol ORDER BY COALESCE(TRY_CAST(PeriodEnd AS DATE), CAST(TRY_STRPTIME(CAST(PeriodEnd AS VARCHAR), '%d-%m-%Y') AS DATE)) ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) AS NetProfit_Cr,
+                    SUM(BasicEPS_Rs) OVER (PARTITION BY Symbol ORDER BY COALESCE(TRY_CAST(PeriodEnd AS DATE), CAST(TRY_STRPTIME(CAST(PeriodEnd AS VARCHAR), '%d-%m-%Y') AS DATE)) ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) AS BasicEPS_Rs,
                     SUM( COALESCE(PBT_Cr, 0) + COALESCE(Interest_Cr, 0) + COALESCE(Depreciation_Cr, 0) - COALESCE(OtherIncome_Cr, 0) )
-                        OVER (PARTITION BY Symbol ORDER BY PeriodEnd ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) AS EBITDA_Cr,
+                        OVER (PARTITION BY Symbol ORDER BY COALESCE(TRY_CAST(PeriodEnd AS DATE), CAST(TRY_STRPTIME(CAST(PeriodEnd AS VARCHAR), '%d-%m-%Y') AS DATE)) ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) AS EBITDA_Cr,
                     SUM( COALESCE(PBT_Cr, 0) + COALESCE(Interest_Cr, 0) )
-                        OVER (PARTITION BY Symbol ORDER BY PeriodEnd ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) AS EBIT_Cr,
-                    ROW_NUMBER() OVER (PARTITION BY Symbol ORDER BY PeriodEnd DESC) AS rn
+                        OVER (PARTITION BY Symbol ORDER BY COALESCE(TRY_CAST(PeriodEnd AS DATE), CAST(TRY_STRPTIME(CAST(PeriodEnd AS VARCHAR), '%d-%m-%Y') AS DATE)) ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) AS EBIT_Cr,
+                    ROW_NUMBER() OVER (PARTITION BY Symbol ORDER BY COALESCE(TRY_CAST(PeriodEnd AS DATE), CAST(TRY_STRPTIME(CAST(PeriodEnd AS VARCHAR), '%d-%m-%Y') AS DATE)) DESC) AS rn
                 FROM dedup_fin WHERE fn_rn = 1
             ),
             latest_fin AS (
