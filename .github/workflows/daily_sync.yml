@@ -23,23 +23,46 @@ on:
       start_date:
         description: "Backfill start date (YYYY-MM-DD)"
         required: false
-        default: "2016-01-01"
+        default: "2000-01-01"
       end_date:
         description: "Backfill end date (YYYY-MM-DD, leave blank for today)"
         required: false
         default: ""
+      datasets:
+        description: "Optional comma-separated backfill datasets (equities,fo,indices,amfi,participant_oi,participant_vol,deals,insider_pit,actions,xbrl,macro)"
+        required: false
+        default: ""
+      seed_start_year:
+        description: "Start year for seed-cloud-pre2016 (Upstox V3 supports 2000+)"
+        required: false
+        default: "2000"
       include_fo:
         description: "Include F&O Option Chains & Futures"
         required: false
         default: false
         type: boolean
       include_amfi_history:
-        description: "Include AMFI Historical NAVs (2006+)"
+        description: "Include AMFI Historical NAVs (2006+) & Monthly AUM"
+        required: false
+        default: false
+        type: boolean
+      comprehensive_xbrl:
+        description: "Use --comprehensive (NSE XBRL + BSE filings) in xbrl-all-market"
+        required: false
+        default: true
+        type: boolean
+      upgrade_sparse:
+        description: "Re-sync sparse BSE-only symbols in xbrl-all-market (--upgrade-sparse)"
         required: false
         default: false
         type: boolean
       force:
         description: "Force redownload even if partitions/indices already exist on disk"
+        required: false
+        default: false
+        type: boolean
+      strict_release:
+        description: "Fail stage-release if quality audit flags anomalies (--strict)"
         required: false
         default: false
         type: boolean
@@ -177,27 +200,50 @@ jobs:
         run: uv run datalake doctor
 
       - name: Execute Scraper in Cloud
+        env:
+          MODE: ${{ github.event.inputs.mode || 'daily' }}
+          START_DATE: ${{ github.event.inputs.start_date || '2000-01-01' }}
+          END_DATE: ${{ github.event.inputs.end_date }}
+          DATASETS: ${{ github.event.inputs.datasets }}
+          SEED_START_YEAR: ${{ github.event.inputs.seed_start_year || '2000' }}
+          INCLUDE_FO: ${{ github.event.inputs.include_fo }}
+          INCLUDE_AMFI_HISTORY: ${{ github.event.inputs.include_amfi_history }}
+          COMPREHENSIVE_XBRL: ${{ github.event.inputs.comprehensive_xbrl }}
+          UPGRADE_SPARSE: ${{ github.event.inputs.upgrade_sparse }}
+          FORCE: ${{ github.event.inputs.force }}
         run: |
-          MODE="${{ github.event.inputs.mode || 'daily' }}"
           if [ "$MODE" = "backfill" ]; then
-            ARGS="--start ${{ github.event.inputs.start_date || '2016-01-01' }}"
-            if [ -n "${{ github.event.inputs.end_date }}" ]; then
-              ARGS="$ARGS --end ${{ github.event.inputs.end_date }}"
+            ARGS=(--start "$START_DATE")
+            if [ -n "$END_DATE" ]; then
+              ARGS+=(--end "$END_DATE")
             fi
-            if [ "${{ github.event.inputs.include_fo }}" = "true" ]; then
-              ARGS="$ARGS --include-fo"
+            if [ -n "$DATASETS" ]; then
+              ARGS+=(--datasets "$DATASETS")
             fi
-            if [ "${{ github.event.inputs.include_amfi_history }}" = "true" ]; then
-              ARGS="$ARGS --amfi-history"
+            if [ "$INCLUDE_FO" = "true" ]; then
+              ARGS+=(--include-fo)
             fi
-            if [ "${{ github.event.inputs.force }}" = "true" ]; then
-              ARGS="$ARGS --force"
+            if [ "$INCLUDE_AMFI_HISTORY" = "true" ]; then
+              ARGS+=(--amfi-history)
             fi
-            uv run datalake backfill $ARGS
+            if [ "$FORCE" = "true" ]; then
+              ARGS+=(--force)
+            fi
+            uv run datalake backfill "${ARGS[@]}"
           elif [ "$MODE" = "seed-cloud-pre2016" ]; then
-            uv run datalake seed-cloud --start-year 2008 --end-year 2015
+            uv run datalake seed-cloud --start-year "$SEED_START_YEAR" --end-year 2015
           elif [ "$MODE" = "xbrl-all-market" ]; then
-            uv run datalake xbrl --all-market --limit 500
+            ARGS=(--all-market --limit 500)
+            if [ "$COMPREHENSIVE_XBRL" = "true" ]; then
+              ARGS+=(--comprehensive)
+            fi
+            if [ "$UPGRADE_SPARSE" = "true" ]; then
+              ARGS+=(--upgrade-sparse)
+            fi
+            if [ "$FORCE" = "true" ]; then
+              ARGS+=(--force)
+            fi
+            uv run datalake xbrl "${ARGS[@]}"
           elif [ "$MODE" = "doctor-only" ]; then
             uv run datalake doctor
           else
@@ -209,18 +255,23 @@ jobs:
         run: |
           uv run datalake doctor
           uv run datalake status
+          uv run datalake audit || true
 
       - name: Stage, Verify & Publish Updated Data Lake to GitHub Release (`datalake-latest`)
         if: always()
         env:
           GH_TOKEN: ${{ github.token }}
+          STRICT_RELEASE: ${{ github.event.inputs.strict_release }}
         run: |
           if [ -d data ] && [ -f data/state.db ]; then
-            STAGE_ARGS="--staging-dir /tmp/release_assets"
+            STAGE_ARGS=(--staging-dir /tmp/release_assets)
             if [ -f /tmp/prev_manifest.json ]; then
-              STAGE_ARGS="$STAGE_ARGS --prev-manifest /tmp/prev_manifest.json"
+              STAGE_ARGS+=(--prev-manifest /tmp/prev_manifest.json)
             fi
-            uv run datalake stage-release $STAGE_ARGS
+            if [ "$STRICT_RELEASE" = "true" ]; then
+              STAGE_ARGS+=(--strict)
+            fi
+            uv run datalake stage-release "${STAGE_ARGS[@]}"
             tar --zstd -cf /tmp/datalake_store.tar.zst data/
             tar --zstd -tf /tmp/datalake_store.tar.zst >/dev/null
             ARCHIVE_SIZE=$(stat -c%s /tmp/datalake_store.tar.zst)
