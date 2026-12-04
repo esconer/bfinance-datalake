@@ -39,63 +39,122 @@ class OHLCVAdjuster:
                 self._bse_actions = read_table_safe(p) if p.exists() else pd.DataFrame()
             return self._bse_actions
 
+    @staticmethod
+    def _merge_missing_splits(
+        primary: pd.DataFrame,
+        fallback: pd.DataFrame,
+        include_non_adjusting: bool = False,
+        tolerance_days: int = 5,
+    ) -> pd.DataFrame:
+        """Merge missing split/bonus multipliers from fallback (NSE) into primary (BSE) actions."""
+        if fallback.empty or "ExDate" not in fallback.columns or "ShareMultiplier" not in fallback.columns:
+            return primary
+        sm_fb = pd.to_numeric(fallback["ShareMultiplier"], errors="coerce")
+        fb_splits = fallback[np.isfinite(sm_fb) & (sm_fb > 0.0) & (sm_fb != 1.0)].copy()
+        if fb_splits.empty:
+            return primary
+
+        existing_split_dates = pd.DatetimeIndex([])
+        if not primary.empty and "ExDate" in primary.columns and "ShareMultiplier" in primary.columns:
+            sm_p = pd.to_numeric(primary["ShareMultiplier"], errors="coerce")
+            p_splits = primary[np.isfinite(sm_p) & (sm_p > 0.0) & (sm_p != 1.0)]
+            if not p_splits.empty:
+                existing_split_dates = pd.DatetimeIndex(
+                    pd.to_datetime(p_splits["ExDate"], errors="coerce").dropna().dt.normalize()
+                )
+
+        tol = pd.Timedelta(days=tolerance_days)
+        missing_rows = []
+        for _, row in fb_splits.iterrows():
+            ex_dt = pd.Timestamp(row["ExDate"]).normalize()
+            if len(existing_split_dates) > 0 and (abs(existing_split_dates - ex_dt) <= tol).any():
+                continue
+            r_copy = row.copy()
+            if "DividendPerShareRs" in r_copy.index:
+                r_copy["DividendPerShareRs"] = 0.0
+            missing_rows.append(r_copy)
+
+        if not missing_rows:
+            return primary
+
+        missing_df = pd.DataFrame(missing_rows)
+        comb = missing_df.reset_index(drop=True) if primary.empty else pd.concat([primary, missing_df], ignore_index=True)
+        if include_non_adjusting:
+            return comb.sort_values("ExDate").reset_index(drop=True)
+        return (
+            comb.groupby("ExDate", as_index=False)
+            .agg({"ActionType": "first", "DividendPerShareRs": "sum", "ShareMultiplier": "prod"})
+            .sort_values("ExDate")
+            .reset_index(drop=True)
+        )
+
     def get_symbol_actions(
         self,
         symbol_or_scrip: str,
         exchange: str = "NSE",
         include_non_adjusting: bool = False,
+        fallback_nse_symbol: str | None = None,
     ) -> pd.DataFrame:
         cols = ["ExDate", "ActionType", "DividendPerShareRs", "ShareMultiplier"]
-        act_df = self._load_actions(exchange)
-        if act_df.empty:
-            return pd.DataFrame(columns=cols)
-
         exch = exchange.upper()
-        key = str(symbol_or_scrip).strip().upper()
-        if key.endswith(".0"):
-            key = key[:-2]
+        act_df = self._load_actions(exch)
 
-        if exch == "NSE" and "symbol" in act_df.columns:
-            aliases = set(self.resolver.all_aliases(key))
-            sub = act_df[act_df["symbol"].astype(str).str.strip().str.upper().isin(aliases)].copy()
-        elif "scrip_code" in act_df.columns:
-            sc_series = act_df["scrip_code"].astype(str).str.replace(r"\.0$", "", regex=True).str.strip()
-            mask = sc_series == key
-            if "short_name" in act_df.columns:
-                mask = mask | (act_df["short_name"].astype(str).str.strip().str.upper() == key)
-            sub = act_df[mask].copy()
-        else:
-            return pd.DataFrame(columns=cols)
+        primary = pd.DataFrame(columns=cols)
+        if not act_df.empty:
+            key = str(symbol_or_scrip).strip().upper()
+            if key.endswith(".0"):
+                key = key[:-2]
 
-        if sub.empty:
-            return pd.DataFrame(columns=cols)
+            if exch == "NSE" and "symbol" in act_df.columns:
+                aliases = set(self.resolver.all_aliases(key))
+                sub = act_df[act_df["symbol"].astype(str).str.strip().str.upper().isin(aliases)].copy()
+            elif "scrip_code" in act_df.columns:
+                sc_series = act_df["scrip_code"].astype(str).str.replace(r"\.0$", "", regex=True).str.strip()
+                mask = sc_series == key
+                if "short_name" in act_df.columns:
+                    mask = mask | (act_df["short_name"].astype(str).str.strip().str.upper() == key)
+                sub = act_df[mask].copy()
+            else:
+                sub = pd.DataFrame()
 
-        if "ActionType" in sub.columns:
-            sub = sub[sub["ActionType"] != "SKIP_NON_EQUITY"].copy()
-        else:
-            sub["ActionType"] = "OTHER"
+            if not sub.empty:
+                if "ActionType" in sub.columns:
+                    sub = sub[sub["ActionType"] != "SKIP_NON_EQUITY"].copy()
+                else:
+                    sub["ActionType"] = "OTHER"
 
-        sub["ExDate"] = pd.to_datetime(sub["ExDate"], errors="coerce").dt.normalize()
-        div_num = pd.to_numeric(sub["DividendPerShareRs"], errors="coerce").to_numpy(dtype=float)
-        sub["DividendPerShareRs"] = np.where(np.isfinite(div_num) & (div_num > 0.0), div_num, 0.0)
-        sm_num = pd.to_numeric(sub["ShareMultiplier"], errors="coerce").to_numpy(dtype=float)
-        sub["ShareMultiplier"] = np.where(np.isfinite(sm_num) & (sm_num > 0.0), sm_num, 1.0)
-        sub = sub.dropna(subset=["ExDate"])
-        if include_non_adjusting:
-            keep_cols = [c for c in ("ExDate", "ActionType", "DividendPerShareRs", "ShareMultiplier", "subject", "Purpose") if c in sub.columns]
-            return (
-                sub[sub["ActionType"].isin({"DIVIDEND", "SPLIT", "CONSOLIDATION", "BONUS", "DEMERGER", "RIGHTS", "BUYBACK"})][keep_cols]
-                .sort_values("ExDate")
-                .reset_index(drop=True)
+                sub["ExDate"] = pd.to_datetime(sub["ExDate"], errors="coerce").dt.normalize()
+                div_num = pd.to_numeric(sub["DividendPerShareRs"], errors="coerce").to_numpy(dtype=float)
+                sub["DividendPerShareRs"] = np.where(np.isfinite(div_num) & (div_num > 0.0), div_num, 0.0)
+                sm_num = pd.to_numeric(sub["ShareMultiplier"], errors="coerce").to_numpy(dtype=float)
+                sub["ShareMultiplier"] = np.where(np.isfinite(sm_num) & (sm_num > 0.0), sm_num, 1.0)
+                sub = sub.dropna(subset=["ExDate"])
+                if include_non_adjusting:
+                    keep_cols = [c for c in ("ExDate", "ActionType", "DividendPerShareRs", "ShareMultiplier", "subject", "Purpose") if c in sub.columns]
+                    primary = (
+                        sub[sub["ActionType"].isin({"DIVIDEND", "SPLIT", "CONSOLIDATION", "BONUS", "DEMERGER", "RIGHTS", "BUYBACK"})][keep_cols]
+                        .sort_values("ExDate")
+                        .reset_index(drop=True)
+                    )
+                else:
+                    sub = sub[(sub["DividendPerShareRs"] > 0.0) | (sub["ShareMultiplier"] != 1.0)]
+                    if not sub.empty:
+                        primary = (
+                            sub.groupby("ExDate", as_index=False)
+                            .agg({"ActionType": "first", "DividendPerShareRs": "sum", "ShareMultiplier": "prod"})
+                            .sort_values("ExDate")
+                            .reset_index(drop=True)
+                        )
+
+        if exch == "BSE" and fallback_nse_symbol:
+            nse_act = self.get_symbol_actions(
+                fallback_nse_symbol, exchange="NSE", include_non_adjusting=include_non_adjusting
             )
-        sub = sub[(sub["DividendPerShareRs"] > 0.0) | (sub["ShareMultiplier"] != 1.0)]
+            primary = self._merge_missing_splits(
+                primary, nse_act, include_non_adjusting=include_non_adjusting
+            )
 
-        return (
-            sub.groupby("ExDate", as_index=False)
-            .agg({"ActionType": "first", "DividendPerShareRs": "sum", "ShareMultiplier": "prod"})
-            .sort_values("ExDate")
-            .reset_index(drop=True)
-        )
+        return primary
 
     def apply_adjustments(
         self,
@@ -105,6 +164,7 @@ class OHLCVAdjuster:
         auto_adjust: bool = False,
         include_future_splits: bool = False,
         adjust_dividends: bool = True,
+        fallback_nse_symbol: str | None = None,
     ) -> pd.DataFrame:
         if df.empty:
             return df.copy()
@@ -124,7 +184,10 @@ class OHLCVAdjuster:
         out["Stock Splits"] = 0.0
 
         post_window_split_factor = 1.0
-        actions = self.get_symbol_actions(symbol_or_scrip, exchange=exchange)
+        if fallback_nse_symbol:
+            actions = self.get_symbol_actions(symbol_or_scrip, exchange=exchange, fallback_nse_symbol=fallback_nse_symbol)
+        else:
+            actions = self.get_symbol_actions(symbol_or_scrip, exchange=exchange)
         if not actions.empty:
             trading_dates = out["Date"].to_numpy()
             min_dt, max_dt = trading_dates[0], trading_dates[-1]

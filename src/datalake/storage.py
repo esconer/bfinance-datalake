@@ -100,6 +100,21 @@ NUMERIC_FLOAT_COLS: frozenset[str] = frozenset({
     "buyValue",
     "sellValue",
     "netValue",
+    # F&O Participant OI & Volume numeric contract columns
+    "Future Index Long",
+    "Future Index Short",
+    "Future Stock Long",
+    "Future Stock Short",
+    "Option Index Call Long",
+    "Option Index Put Long",
+    "Option Index Call Short",
+    "Option Index Put Short",
+    "Option Stock Call Long",
+    "Option Stock Put Long",
+    "Option Stock Call Short",
+    "Option Stock Put Short",
+    "Total Long Contracts",
+    "Total Short Contracts",
 })
 
 _NUMERIC_SUFFIXES: tuple[str, ...] = ("_Cr", "_Rs", "_Pct")

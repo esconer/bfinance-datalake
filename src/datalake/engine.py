@@ -33,6 +33,59 @@ def _to_naive_timestamp(value: str | date | pd.Timestamp) -> pd.Timestamp:
     return ts.normalize()
 
 
+_FO_INSTRUMENT_CANON: dict[str, str] = {
+    "IDF": "FUTIDX",
+    "STF": "FUTSTK",
+    "IDO": "OPTIDX",
+    "STO": "OPTSTK",
+}
+
+_PARTICIPANT_NUMERIC_COLS: tuple[str, ...] = (
+    "Future Index Long",
+    "Future Index Short",
+    "Future Stock Long",
+    "Future Stock Short",
+    "Option Index Call Long",
+    "Option Index Put Long",
+    "Option Index Call Short",
+    "Option Index Put Short",
+    "Option Stock Call Long",
+    "Option Stock Put Long",
+    "Option Stock Call Short",
+    "Option Stock Put Short",
+    "Total Long Contracts",
+    "Total Short Contracts",
+)
+
+
+def _canonicalize_fo_instrument_type(df: pd.DataFrame) -> pd.DataFrame:
+    """Normalize post-2024-07-08 UDiFF F&O instrument codes (IDF/STF/IDO/STO) to canonical names."""
+    if df.empty or "InstrumentType" not in df.columns:
+        return df
+    out = df.copy()
+    out["InstrumentType"] = (
+        out["InstrumentType"].astype(str).str.strip().str.upper().replace(_FO_INSTRUMENT_CANON)
+    )
+    return out
+
+
+def _sanitize_participant_df(df: pd.DataFrame) -> pd.DataFrame:
+    """Drop stray Unnamed: columns and coerce all 14 participant contract columns to numeric floats."""
+    if df.empty:
+        return df
+    unnamed = [c for c in df.columns if str(c).strip().lower().startswith("unnamed:")]
+    out = df.drop(columns=unnamed) if unnamed else df.copy()
+    for col in _PARTICIPANT_NUMERIC_COLS:
+        if col in out.columns:
+            s = out[col]
+            if pd.api.types.is_numeric_dtype(s):
+                out[col] = pd.to_numeric(s, errors="coerce").astype(float)
+            else:
+                cleaned = s.astype(str).str.replace(",", "", regex=False).str.strip()
+                out[col] = pd.to_numeric(cleaned, errors="coerce").astype(float)
+    return out
+
+
 @dataclass(frozen=True)
 class SecurityIdentity:
     """Unified crosswalk identity linking NSE Symbol, BSE ScripCode, ISIN, and historical rename aliases."""
@@ -539,9 +592,11 @@ class UnifiedLakeEngine:
                 s_dt = self._resolve_period_start(period, e_dt)
 
         key_for_actions = ident.symbol if exch == "NSE" else (ident.bse_code or ident.symbol)
+        nse_fallback = ident.symbol if (exch == "BSE" and ident.symbol) else None
         adj = self.adjuster.apply_adjustments(
             raw, key_for_actions, exchange=exch, auto_adjust=auto_adjust,
-            adjust_dividends=adjust_dividends, include_future_splits=True
+            adjust_dividends=adjust_dividends, include_future_splits=True,
+            fallback_nse_symbol=nse_fallback,
         )
         adj = adj[(adj["Date"] >= s_dt) & (adj["Date"] <= e_dt)].reset_index(drop=True)
         return adj
@@ -580,11 +635,14 @@ class UnifiedLakeEngine:
             return {}
 
         idents = [self.resolve(q) for q in queries]
+        canon_to_nse_sym: dict[str, str] = {}
         if exch == "BSE":
             alias_to_canon = {}
             for ident in idents:
                 target_k = ident.bse_code or ident.symbol
                 alias_to_canon[target_k] = target_k
+                if ident.symbol:
+                    canon_to_nse_sym[target_k] = ident.symbol
                 for al in ident.aliases:
                     alias_to_canon[al] = target_k
                 if ident.bse_code:
@@ -617,7 +675,11 @@ class UnifiedLakeEngine:
             if exch == "NSE":
                 grp = self._dedup_nse_equity_series(grp)
             grp = grp.sort_values("Date").drop_duplicates(subset=["Date"], keep="last")
-            adj = self.adjuster.apply_adjustments(grp, str(canon_sym), exchange=exch, auto_adjust=auto_adjust, include_future_splits=True)
+            nse_fb = canon_to_nse_sym.get(str(canon_sym)) if exch == "BSE" else None
+            adj = self.adjuster.apply_adjustments(
+                grp, str(canon_sym), exchange=exch, auto_adjust=auto_adjust,
+                include_future_splits=True, fallback_nse_symbol=nse_fb,
+            )
             out_map[str(canon_sym)] = adj[(adj["Date"] >= s_dt) & (adj["Date"] <= e_dt)].reset_index(drop=True)
         return out_map
 
@@ -994,7 +1056,7 @@ class UnifiedLakeEngine:
 
     def factor_returns(
         self,
-        start: str | date = "2005-01-01",
+        start: str | date = "2000-01-01",
         end: str | date | None = None,
     ) -> pd.DataFrame:
         """
@@ -1580,7 +1642,7 @@ class UnifiedLakeEngine:
                     frames.append(sub)
         if not frames:
             return pd.DataFrame()
-        df = pd.concat(frames, ignore_index=True)
+        df = _sanitize_participant_df(pd.concat(frames, ignore_index=True))
         df["Date"] = pd.to_datetime(df["Date"]).dt.normalize()
         if s_dt is not None:
             df = df[df["Date"] >= s_dt]
@@ -1621,7 +1683,7 @@ class UnifiedLakeEngine:
                     frames.append(sub)
         if not frames:
             return pd.DataFrame()
-        df = pd.concat(frames, ignore_index=True)
+        df = _sanitize_participant_df(pd.concat(frames, ignore_index=True))
         df["Date"] = pd.to_datetime(df["Date"]).dt.normalize()
         if s_dt is not None:
             df = df[df["Date"] >= s_dt]
@@ -1718,7 +1780,7 @@ class UnifiedLakeEngine:
                             ) AS _rk
                         FROM {view}
                         WHERE Symbol IN ({aliases_sql})
-                          AND OptionType = 'XX'
+                          AND OptionType IN ('XX', 'FF')
                           AND CAST(Date AS DATE) BETWEEN DATE '{s_dt.strftime('%Y-%m-%d')}' AND DATE '{e_dt.strftime('%Y-%m-%d')}'
                           AND CAST(ExpiryDate AS DATE) >= CAST(Date AS DATE)
                     )
@@ -1727,13 +1789,14 @@ class UnifiedLakeEngine:
                 out = self.sql(q)
                 if not out.empty:
                     out["Symbol"] = sym
+                    out = _canonicalize_fo_instrument_type(out)
                 return out.reset_index(drop=True)
 
         frames = []
         for yr in range(s_dt.year, e_dt.year + 1):
             p = fo_dir / f"{exch}_fo_{yr}.parquet"
             if p.exists():
-                sub = self._read_filtered_parquet(p, filters=[("Symbol", "in", fo_aliases), ("OptionType", "==", "XX")])
+                sub = self._read_filtered_parquet(p, filters=[("Symbol", "in", fo_aliases), ("OptionType", "in", ["XX", "FF"])])
                 if not sub.empty:
                     sub["Symbol"] = sym
                     frames.append(sub)
@@ -1750,7 +1813,7 @@ class UnifiedLakeEngine:
         df = df.sort_values(["Date", "ExpiryDate"])
         df["_ContractRank"] = df.groupby("Date").cumcount() + 1
         out = df[df["_ContractRank"] == contract].drop(columns=["_ContractRank"]).reset_index(drop=True)
-        return out
+        return _canonicalize_fo_instrument_type(out)
 
     def mutual_fund(self, scheme_code: int | str, start: str | date | None = None, end: str | date | None = None) -> pd.DataFrame:
         """Return historical NAV series for a Mutual Fund scheme code across 2006..2026."""
@@ -1994,6 +2057,31 @@ class UnifiedLakeEngine:
                     matches = list(self.root.glob(glob_pat))
                     if matches:
                         full_glob = str((self.root / glob_pat).as_posix())
+                        if view_name in ("participant_oi", "participant_vol"):
+                            try:
+                                desc_rows = self._duck.execute(
+                                    f"DESCRIBE SELECT * FROM read_parquet('{full_glob}', union_by_name=true)"
+                                ).fetchall()
+                                numeric_set = set(_PARTICIPANT_NUMERIC_COLS)
+                                select_parts = []
+                                for row in desc_rows:
+                                    col_name = str(row[0])
+                                    if col_name.strip().lower().startswith("unnamed:"):
+                                        continue
+                                    q_col = '"' + col_name.replace('"', '""') + '"'
+                                    if col_name in numeric_set:
+                                        select_parts.append(
+                                            f"TRY_CAST(REPLACE(TRIM(CAST({q_col} AS VARCHAR)), ',', '') AS DOUBLE) AS {q_col}"
+                                        )
+                                    else:
+                                        select_parts.append(q_col)
+                                proj = ", ".join(select_parts) if select_parts else "*"
+                                self._duck.execute(
+                                    f"CREATE OR REPLACE VIEW {view_name} AS SELECT {proj} FROM read_parquet('{full_glob}', union_by_name=true);"
+                                )
+                                continue
+                            except Exception:
+                                pass
                         self._duck.execute(
                             f"CREATE OR REPLACE VIEW {view_name} AS SELECT * FROM read_parquet('{full_glob}', union_by_name=true);"
                         )

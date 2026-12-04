@@ -165,7 +165,7 @@ class DerivativesEODScraper:
             "Symbol": df["SYMBOL"].astype(str).str.strip().str.upper().map(lambda s: _FO_SYMBOL_MAP.get(s, s)),
             "ExpiryDate": pd.to_datetime(df["EXPIRY_DT"].astype(str).str.strip(), format="mixed", dayfirst=True, errors="coerce"),
             "StrikePrice": pd.to_numeric(df["STRIKE_PR"], errors="coerce").fillna(0.0).astype("float64"),
-            "OptionType": df[opt_col].fillna("XX").astype(str).str.strip(),
+            "OptionType": df[opt_col].fillna("XX").astype(str).str.strip().str.upper().replace({"FF": "XX", "": "XX", "NAN": "XX", "NONE": "XX"}),
             "Open": pd.to_numeric(df["OPEN"], errors="coerce").astype("float64"),
             "High": pd.to_numeric(df["HIGH"], errors="coerce").astype("float64"),
             "Low": pd.to_numeric(df["LOW"], errors="coerce").astype("float64"),
@@ -201,6 +201,15 @@ class DerivativesEODScraper:
     def _finalize_fo_frame(out: pd.DataFrame) -> pd.DataFrame:
         if out.empty:
             return out
+        if "OptionType" in out.columns:
+            out["OptionType"] = (
+                out["OptionType"]
+                .fillna("XX")
+                .astype(str)
+                .str.strip()
+                .str.upper()
+                .replace({"FF": "XX", "": "XX", "NAN": "XX", "NONE": "XX"})
+            )
         num_cols = (
             "StrikePrice", "Open", "High", "Low", "Close", "SettlePrice",
             "UnderlyingPrice", "Contracts", "TurnoverValue", "OpenInterest", "ChangeInOI",

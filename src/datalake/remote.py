@@ -14,7 +14,13 @@ import urllib.request
 import zlib
 import pandas as pd
 
-from datalake.engine import UnifiedLakeEngine, _escape_sql_literal, _to_naive_timestamp
+from datalake.engine import (
+    UnifiedLakeEngine,
+    _canonicalize_fo_instrument_type,
+    _escape_sql_literal,
+    _sanitize_participant_df,
+    _to_naive_timestamp,
+)
 
 try:
     import duckdb
@@ -609,6 +615,120 @@ class RemoteLakeClient:
             out["Dividends"] = np.round(out["Dividends"] * cum_split, 4)
         return out
 
+    def _resolve_nse_symbol_for_bse(
+        self,
+        sym: str,
+        bse_canon_key: str | None = None,
+        bse_entry: dict | None = None,
+        isin: str | None = None,
+    ) -> str | None:
+        """Resolve the corresponding NSE symbol for a BSE scrip via bse_to_symbol, ISIN, or pack metadata."""
+        nse_idx = self._load_ticker_index("NSE")
+        if nse_idx:
+            b2s = nse_idx.get("bse_to_symbol", {})
+            i2s = nse_idx.get("isin_to_symbol", {})
+            aliases = nse_idx.get("aliases", {})
+            tickers = nse_idx.get("tickers", {})
+            for code in (bse_canon_key, sym):
+                if code and code in b2s:
+                    return str(b2s[code])
+            meta = (bse_entry or {}).get("meta", {}) if isinstance(bse_entry, dict) else {}
+            cand_isin = isin or meta.get("isin")
+            if cand_isin:
+                cand_isin_u = str(cand_isin).strip().upper()
+                if cand_isin_u in i2s:
+                    return str(i2s[cand_isin_u])
+            meta_sym = meta.get("symbol")
+            if meta_sym:
+                ms = str(meta_sym).strip().upper()
+                if ms in aliases:
+                    return str(aliases[ms])
+                if ms in tickers:
+                    return ms
+            if sym and not sym.isdigit():
+                if sym in aliases:
+                    return str(aliases[sym])
+                if sym in tickers:
+                    return sym
+        meta = (bse_entry or {}).get("meta", {}) if isinstance(bse_entry, dict) else {}
+        if meta.get("symbol"):
+            return str(meta["symbol"]).strip().upper()
+        if sym and not sym.isdigit():
+            return sym
+        return None
+
+    @staticmethod
+    def _extract_missing_nse_splits(
+        nse_act: pd.DataFrame,
+        existing_split_dates: pd.DatetimeIndex,
+        tolerance_days: int = 5,
+    ) -> list[tuple[pd.Timestamp, float]]:
+        """Extract NSE split/bonus (ExDate, ShareMultiplier) pairs missing from BSE within +/-tolerance_days."""
+        import numpy as np
+        if nse_act is None or nse_act.empty:
+            return []
+        ex_col = "ExDate" if "ExDate" in nse_act.columns else (
+            "ExDate_1" if "ExDate_1" in nse_act.columns else (
+                "exDate" if "exDate" in nse_act.columns else None
+            )
+        )
+        if not ex_col or "ShareMultiplier" not in nse_act.columns:
+            return []
+        ex_dts = pd.to_datetime(nse_act[ex_col], errors="coerce").dt.normalize()
+        sm_vals = pd.to_numeric(nse_act["ShareMultiplier"], errors="coerce")
+        valid = ex_dts.notna() & np.isfinite(sm_vals) & (sm_vals > 0.0) & (sm_vals != 1.0)
+        if not valid.any():
+            return []
+        tol = pd.Timedelta(days=tolerance_days)
+        by_date: dict[pd.Timestamp, float] = {}
+        for dt, sm in zip(ex_dts[valid], sm_vals[valid]):
+            if len(existing_split_dates) > 0 and (abs(existing_split_dates - dt) <= tol).any():
+                continue
+            by_date[dt] = by_date.get(dt, 1.0) * float(sm)
+        return sorted(by_date.items(), key=lambda x: x[0])
+
+    @staticmethod
+    def _apply_missing_splits_to_precomputed_df(
+        df: pd.DataFrame,
+        missing_splits: list[tuple[pd.Timestamp, float]],
+    ) -> pd.DataFrame:
+        """Back-adjust precomputed Adj Close and populate Stock Splits for missing cross-exchange splits."""
+        import numpy as np
+        if df.empty or not missing_splits or "Date" not in df.columns:
+            return df
+        out = df.copy()
+        out["Date"] = pd.to_datetime(out["Date"], errors="coerce").dt.normalize()
+        out = out.dropna(subset=["Date"]).sort_values("Date").reset_index(drop=True)
+        if out.empty:
+            return out
+        if "Stock Splits" not in out.columns:
+            out["Stock Splits"] = 0.0
+        trading_dates = out["Date"].to_numpy()
+        min_dt, max_dt = trading_dates[0], trading_dates[-1]
+
+        is_already_adj = np.zeros(len(out), dtype=bool)
+        if "PrevClose" in out.columns and "TurnoverValue" in out.columns:
+            is_already_adj = (out["PrevClose"].isna() & out["TurnoverValue"].isna()).to_numpy()
+
+        adj_factor = np.ones(len(out), dtype=float)
+        for ex_dt, sm in missing_splits:
+            ex64 = np.array(ex_dt.to_datetime64(), dtype=trading_dates.dtype)
+            if min_dt <= ex64 <= max_dt:
+                idx = int(np.searchsorted(trading_dates, ex64, side="left"))
+                if 0 <= idx < len(out):
+                    cur_s = pd.to_numeric(out.loc[idx, "Stock Splits"], errors="coerce")
+                    cur_s = 0.0 if pd.isna(cur_s) else float(cur_s)
+                    out.loc[idx, "Stock Splits"] = sm if cur_s == 0.0 else cur_s * sm
+                    if idx > 0:
+                        adj_factor[:idx] /= sm
+            elif ex64 > max_dt:
+                adj_factor /= sm
+
+        adj_factor = np.where(is_already_adj, 1.0, adj_factor)
+        if "Adj Close" in out.columns:
+            out["Adj Close"] = np.round(pd.to_numeric(out["Adj Close"], errors="coerce") * adj_factor, 4)
+        return out
+
     def _try_pack_history(
         self,
         sym: str,
@@ -663,25 +783,64 @@ class RemoteLakeClient:
                 cache[f"{exch}_{max_dt.year}"] = max_dt.strftime("%Y-%m-%d")
                 self._fo_max_date_cache = cache
         if "actions" in entry and ("Adj Close" not in df.columns or df["Adj Close"].isna().all()):
-            df = self._apply_pack_actions(df, entry.get("actions", []), auto_adjust=auto_adjust)
-        elif auto_adjust and "Adj Close" in df.columns and "Close" in df.columns:
-            ratio = (df["Adj Close"] / df["Close"].replace(0, float("nan"))).fillna(1.0)
-            for c in ("Open", "High", "Low", "Close", "Last", "PrevClose"):
-                if c in df.columns:
-                    df[c] = (df[c] * ratio).round(4)
-            if "Stock Splits" in df.columns:
-                import numpy as np
-                raw_sp = pd.to_numeric(df["Stock Splits"], errors="coerce").fillna(0.0).replace(0.0, 1.0).to_numpy(dtype=float)
-                sp_arr = np.where(np.isfinite(raw_sp) & (raw_sp > 0.0), raw_sp, 1.0)
-                rev_cum = np.cumprod(sp_arr[::-1])[::-1]
-                cum_sp = np.ones(len(df), dtype=float)
-                if len(df) > 1:
-                    cum_sp[:-1] = 1.0 / rev_cum[1:]
-                for vcol in ("Volume", "DeliverableQty"):
-                    if vcol in df.columns:
-                        df[vcol] = (pd.to_numeric(df[vcol], errors="coerce") / cum_sp).round()
-                if "Dividends" in df.columns:
-                    df["Dividends"] = (pd.to_numeric(df["Dividends"], errors="coerce") * cum_sp).round(4)
+            pack_actions = list(entry.get("actions", []))
+            if exch == "bse":
+                nse_sym = self._resolve_nse_symbol_for_bse(sym, canon_key, entry)
+                if nse_sym:
+                    try:
+                        dos = self.dossier(nse_sym)
+                        nse_act = dos.get("actions", pd.DataFrame())
+                        existing_dts = pd.DatetimeIndex(
+                            [
+                                _to_naive_timestamp(a[0])
+                                for a in pack_actions
+                                if len(a) >= 3 and pd.notna(a[2]) and float(a[2]) not in (0.0, 1.0)
+                            ]
+                        )
+                        for ex_dt, sm in self._extract_missing_nse_splits(nse_act, existing_dts):
+                            pack_actions.append([ex_dt.strftime("%Y-%m-%d"), 0.0, sm])
+                    except Exception:
+                        pass
+            df = self._apply_pack_actions(df, pack_actions, auto_adjust=auto_adjust)
+        else:
+            if exch == "bse" and not df.empty and "Adj Close" in df.columns:
+                nse_sym = self._resolve_nse_symbol_for_bse(sym, canon_key, entry)
+                if nse_sym:
+                    try:
+                        dos = self.dossier(nse_sym)
+                        nse_act = dos.get("actions", pd.DataFrame())
+                        if not nse_act.empty:
+                            existing_dts = pd.DatetimeIndex([])
+                            if "Stock Splits" in df.columns and "Date" in df.columns:
+                                sp_col = pd.to_numeric(df["Stock Splits"], errors="coerce").fillna(0.0)
+                                mask_sp = (sp_col > 0.0) & (sp_col != 1.0)
+                                if mask_sp.any():
+                                    existing_dts = pd.DatetimeIndex(
+                                        pd.to_datetime(df.loc[mask_sp, "Date"], errors="coerce").dropna().dt.normalize()
+                                    )
+                            missing = self._extract_missing_nse_splits(nse_act, existing_dts)
+                            if missing:
+                                df = self._apply_missing_splits_to_precomputed_df(df, missing)
+                    except Exception:
+                        pass
+            if auto_adjust and "Adj Close" in df.columns and "Close" in df.columns:
+                ratio = (df["Adj Close"] / df["Close"].replace(0, float("nan"))).fillna(1.0)
+                for c in ("Open", "High", "Low", "Close", "Last", "PrevClose"):
+                    if c in df.columns:
+                        df[c] = (df[c] * ratio).round(4)
+                if "Stock Splits" in df.columns:
+                    import numpy as np
+                    raw_sp = pd.to_numeric(df["Stock Splits"], errors="coerce").fillna(0.0).replace(0.0, 1.0).to_numpy(dtype=float)
+                    sp_arr = np.where(np.isfinite(raw_sp) & (raw_sp > 0.0), raw_sp, 1.0)
+                    rev_cum = np.cumprod(sp_arr[::-1])[::-1]
+                    cum_sp = np.ones(len(df), dtype=float)
+                    if len(df) > 1:
+                        cum_sp[:-1] = 1.0 / rev_cum[1:]
+                    for vcol in ("Volume", "DeliverableQty"):
+                        if vcol in df.columns:
+                            df[vcol] = (pd.to_numeric(df[vcol], errors="coerce") / cum_sp).round()
+                    if "Dividends" in df.columns:
+                        df["Dividends"] = (pd.to_numeric(df["Dividends"], errors="coerce") * cum_sp).round(4)
         years = pd.to_datetime(df["Date"]).dt.year
         out = (
             df[(years >= start_year) & (years <= end_year)]
@@ -847,6 +1006,27 @@ class RemoteLakeClient:
                             div_v,
                             sp_v,
                         ])
+            if exch == "BSE":
+                isin_val = None
+                if "ISIN" in df.columns:
+                    non_null_isins = df["ISIN"].dropna().astype(str).str.strip()
+                    if not non_null_isins.empty:
+                        isin_val = non_null_isins.iloc[-1]
+                nse_sym = self._resolve_nse_symbol_for_bse(sym, target_key, isin=isin_val)
+                if nse_sym:
+                    try:
+                        nse_act = self.corporate_actions(nse_sym, exchange="NSE", use_pack=False)
+                        existing_dts = pd.DatetimeIndex(
+                            [
+                                _to_naive_timestamp(a[0])
+                                for a in actions_list
+                                if len(a) >= 3 and float(a[2]) not in (0.0, 1.0)
+                            ]
+                        )
+                        for ex_dt, sm in self._extract_missing_nse_splits(nse_act, existing_dts):
+                            actions_list.append([ex_dt.strftime("%Y-%m-%d"), 0.0, sm])
+                    except Exception:
+                        pass
             df = self._apply_pack_actions(df, actions_list, auto_adjust=True)
 
         if columns and not df.empty:
@@ -1418,11 +1598,12 @@ class RemoteLakeClient:
         url_sql = ", ".join(f"'{u}'" for u in urls)
         if client_type:
             df = self._safe_query(
-                f'SELECT * FROM read_parquet([{url_sql}]) WHERE UPPER(TRIM("Client Type")) = ? ORDER BY Date DESC, "Client Type"',
+                f'SELECT * FROM read_parquet([{url_sql}], union_by_name=true) WHERE UPPER(TRIM("Client Type")) = ? ORDER BY Date DESC, "Client Type"',
                 [client_type.strip().upper()],
             )
         else:
-            df = self._safe_query(f'SELECT * FROM read_parquet([{url_sql}]) ORDER BY Date DESC, "Client Type"')
+            df = self._safe_query(f'SELECT * FROM read_parquet([{url_sql}], union_by_name=true) ORDER BY Date DESC, "Client Type"')
+        df = _sanitize_participant_df(df)
         if not df.empty and "Date" in df.columns and (s_dt is not None or e_dt is not None):
             dts = pd.to_datetime(df["Date"]).dt.normalize()
             mask = pd.Series(True, index=df.index)
@@ -1724,18 +1905,19 @@ class RemoteLakeClient:
         url_sql = ", ".join(f"'{u}'" for u in urls)
         aliases = self._fo_aliases(sym)
         ph = ", ".join(["?"] * len(aliases))
-        return self._safe_query(
+        df = self._safe_query(
             f"""
             WITH active_fut AS (
                 SELECT *,
                     ROW_NUMBER() OVER (PARTITION BY CAST(Date AS DATE) ORDER BY CAST(ExpiryDate AS DATE) ASC) AS rk
-                FROM read_parquet([{url_sql}])
-                WHERE Symbol IN ({ph}) AND OptionType = 'XX' AND CAST(ExpiryDate AS DATE) >= CAST(Date AS DATE)
+                FROM read_parquet([{url_sql}], union_by_name=true)
+                WHERE Symbol IN ({ph}) AND OptionType IN ('XX', 'FF') AND CAST(ExpiryDate AS DATE) >= CAST(Date AS DATE)
             )
             SELECT * EXCLUDE (rk) FROM active_fut WHERE rk = ? ORDER BY Date ASC
             """,
             [*aliases, contract],
         )
+        return _canonicalize_fo_instrument_type(df)
 
     def sql(self, query: str, params: list[Any] | None = None) -> pd.DataFrame:
         """Execute arbitrary analytical SQL over remote Parquet datasets via DuckDB."""

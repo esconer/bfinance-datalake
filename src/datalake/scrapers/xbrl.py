@@ -87,6 +87,19 @@ def _is_valid_xbrl_url(url: str | None) -> bool:
     return s.lower().endswith((".xml", ".html"))
 
 
+def _is_html_response(text: str | None) -> bool:
+    """Detect HTML/XHTML error pages returned with HTTP 200 by dead or WAF-blocked endpoints."""
+    if not text:
+        return False
+    head = str(text).lstrip()[:512].lower()
+    return (
+        head.startswith("<!doctype html")
+        or head.startswith("<html")
+        or "<!doctype html" in head
+        or "<html" in head
+    )
+
+
 def _safe_float(v: object) -> float:
     if v is None or v is pd.NA:
         return float("nan")
@@ -383,8 +396,14 @@ class XBRLScraper:
         rep_url = f"https://api.bseindia.com/BseIndiaAPI/api/GetReportNewFor_Result/w?scripcode={sc}"
         try:
             resp = await self.http.get(rep_url, headers=BSE_API_HEADERS, prime_bse=True)
-            if resp.status_code == 200 and resp.text.strip().startswith("{"):
+            if (
+                resp.status_code == 200
+                and not _is_html_response(resp.text)
+                and resp.text.strip().startswith("{")
+            ):
                 data = resp.json()
+                if not isinstance(data, dict):
+                    data = {}
                 row_map = {
                     "revenue": "Sales_Cr",
                     "interest earned": "InterestEarned_Cr",
@@ -454,8 +473,12 @@ class XBRLScraper:
             try:
                 q_url = f"https://api.bseindia.com/BseIndiaAPI/api/PeerGp/w?scripcode={sc}&scripcomare="
                 resp = await self.http.get(q_url, headers=BSE_API_HEADERS, prime_bse=True)
-                if resp.status_code == 200 and resp.text.strip().startswith("{"):
+                if _is_html_response(resp.text):
+                    logger.debug("[BSE PeerGp %s] Skipping HTML/XHTML error response", sym)
+                elif resp.status_code == 200 and resp.text.strip().startswith("{"):
                     data = resp.json()
+                    if not isinstance(data, dict):
+                        data = {}
                     for tbl_key in ("Table", "Table1"):
                         for item in data.get(tbl_key, []) or []:
                             qtr = str(item.get("Qtr") or item.get("Year") or "").strip()
@@ -513,8 +536,96 @@ class XBRLScraper:
         rows: list[dict] = []
         any_200_ok = False
         already_completed_filings = 0
+        seen_xbrl_keys: set[str] = set()
+        sem = asyncio.Semaphore(4)
 
-        # 1. Fetch rich NSE Ind-AS XBRL statements FIRST (full P&L + Balance Sheet + Cash Flow).
+        async def _download_and_parse_xbrl(
+            xbrl_candidates: list[str],
+            filing_dt: str | None,
+            fallback_nature: str | None = None,
+        ) -> tuple[list[dict], bool]:
+            """Try candidate XBRL/iXBRL URLs; returns (parsed_rows, was_already_completed)."""
+            for raw_url in xbrl_candidates:
+                if not _is_valid_xbrl_url(raw_url):
+                    continue
+                filing_key = f"{sym}:{raw_url.split('/')[-1]}"
+                if filing_key in seen_xbrl_keys:
+                    return [], False
+                seen_xbrl_keys.add(filing_key)
+                if self.state.is_completed("xbrl_financials", filing_key):
+                    return [], True
+
+                url_variants = [raw_url]
+                if "nsearchives.nseindia.in" in raw_url:
+                    url_variants.append(raw_url.replace("nsearchives.nseindia.in", "nsearchives.nseindia.com"))
+
+                async with sem:
+                    for try_url in url_variants:
+                        try:
+                            xml_resp = await self.http.get(
+                                try_url, headers=ARCHIVE_HEADERS, prime_nse=True, timeout=15.0
+                            )
+                            if xml_resp.status_code == 200 and b"<" in xml_resp.content[:200]:
+                                parsed_rows = self.parse_indas_xbrl(
+                                    xml_resp.content,
+                                    default_symbol=sym,
+                                    source_url=try_url,
+                                    filing_date=filing_dt,
+                                )
+                                if parsed_rows:
+                                    if fallback_nature:
+                                        for prow in parsed_rows:
+                                            if prow.get("NatureOfReport") in (None, "", "Unknown"):
+                                                prow["NatureOfReport"] = fallback_nature
+                                    self.state.record(
+                                        "xbrl_financials",
+                                        filing_key,
+                                        "OK",
+                                        len(parsed_rows),
+                                        xml_resp.content,
+                                        try_url,
+                                    )
+                                    return parsed_rows, False
+                        except Exception:
+                            continue
+            return [], False
+
+        async def _process_fin_item(
+            item: dict,
+            _period: str,
+            _source_url: str,
+        ) -> list[dict]:
+            nonlocal already_completed_filings
+            if not isinstance(item, dict):
+                return []
+            filing_dt = (
+                item.get("filingDate")
+                or item.get("re_create_dt")
+                or item.get("broadcastDate")
+                or item.get("broadcast_dttm")
+                or item.get("broadcast_Date")
+                or item.get("creation_Date")
+                or item.get("revised_Date")
+            )
+            fallback_nature = str(item.get("consolidated") or "").strip() or None
+            xbrl_candidates = [u for u in (item.get("xbrl"), item.get("ixbrl")) if _is_valid_xbrl_url(u)]
+            if xbrl_candidates:
+                parsed_rows, was_completed = await _download_and_parse_xbrl(
+                    xbrl_candidates, filing_dt, fallback_nature=fallback_nature
+                )
+                if parsed_rows:
+                    return parsed_rows
+                if was_completed:
+                    already_completed_filings += 1
+                    return []
+
+            # JSON Fallback when `xbrl` is `.../corporate/xbrl/-` or XML download unavailable
+            fb_row = self._extract_json_financial_row(
+                item, sym, _period, filing_date=filing_dt, source_url=_source_url
+            )
+            return [fb_row] if fb_row is not None else []
+
+        # 1a. Fetch historical NSE Ind-AS XBRL statements via legacy `corporates-financial-results`.
         for period in ("Quarterly", "Annual"):
             disc_url = (
                 f"https://www.nseindia.com/api/corporates-financial-results"
@@ -522,7 +633,11 @@ class XBRLScraper:
             )
             try:
                 resp = await self.http.get(disc_url, headers=NSE_API_HEADERS, prime_nse=True)
-                if resp.status_code != 200 or not resp.text.strip().startswith("["):
+                if (
+                    resp.status_code != 200
+                    or _is_html_response(resp.text)
+                    or not resp.text.strip().startswith("[")
+                ):
                     continue
                 filings = resp.json()
                 if isinstance(filings, list):
@@ -533,47 +648,52 @@ class XBRLScraper:
                 logger.debug("[XBRL Financials %s %s] %s", sym, period, exc)
                 continue
 
-            sem = asyncio.Semaphore(4)
-
-            async def _process_fin_item(
-                item: dict, _sem: asyncio.Semaphore = sem, _period: str = period
-            ) -> list[dict]:
-                nonlocal already_completed_filings
-                filing_dt = (
-                    item.get("filingDate")
-                    or item.get("re_create_dt")
-                    or item.get("broadcastDate")
-                    or item.get("broadcast_dttm")
-                )
-                xbrl_url = item.get("xbrl")
-                if _is_valid_xbrl_url(xbrl_url):
-                    filing_key = f"{sym}:{xbrl_url.split('/')[-1]}"
-                    if not self.state.is_completed("xbrl_financials", filing_key):
-                        async with _sem:
-                            try:
-                                xml_resp = await self.http.get(xbrl_url, headers=ARCHIVE_HEADERS, prime_nse=True, timeout=15.0)
-                                if xml_resp.status_code == 200 and b"<" in xml_resp.content[:200]:
-                                    parsed_rows = self.parse_indas_xbrl(
-                                        xml_resp.content, default_symbol=sym, source_url=xbrl_url, filing_date=filing_dt
-                                    )
-                                    if parsed_rows:
-                                        self.state.record(
-                                            "xbrl_financials", filing_key, "OK", len(parsed_rows), xml_resp.content, xbrl_url
-                                        )
-                                        return parsed_rows
-                            except Exception:
-                                pass
-                    else:
-                        already_completed_filings += 1
-                        return []
-
-                # JSON Fallback when `xbrl` is `.../corporate/xbrl/-` or XML download unavailable
-                fb_row = self._extract_json_financial_row(item, sym, _period, filing_date=filing_dt)
-                return [fb_row] if fb_row is not None else []
-
-            batches = await asyncio.gather(*[_process_fin_item(it) for it in filings])
+            batches = await asyncio.gather(
+                *[_process_fin_item(it, period, "https://www.nseindia.com/api/corporates-financial-results") for it in filings]
+            )
             for b in batches:
                 rows.extend(b)
+
+        # 1b. Fetch 2025+ NSE Integrated Filing financial statements (`integrated-filing-results`).
+        if_url = f"https://www.nseindia.com/api/integrated-filing-results?index=equities&symbol={sym}"
+        try:
+            if_resp = await self.http.get(if_url, headers=NSE_API_HEADERS, prime_nse=True)
+            if (
+                if_resp.status_code == 200
+                and not _is_html_response(if_resp.text)
+                and if_resp.text.strip().startswith(("{", "["))
+            ):
+                if_payload = if_resp.json()
+                if_filings = if_payload.get("data", []) if isinstance(if_payload, dict) else if_payload
+                if isinstance(if_filings, list):
+                    any_200_ok = True
+                    fin_only = [
+                        it
+                        for it in if_filings
+                        if isinstance(it, dict)
+                        and (
+                            "financial" in str(it.get("type") or "").lower()
+                            or (
+                                not it.get("type")
+                                and "GOVERNANCE" not in str(it.get("xbrl") or "").upper()
+                            )
+                        )
+                    ]
+                    if fin_only:
+                        if_batches = await asyncio.gather(
+                            *[
+                                _process_fin_item(
+                                    it,
+                                    "Annual" if str(it.get("audited") or "").strip().lower() == "audited" else "Quarterly",
+                                    "https://www.nseindia.com/api/integrated-filing-results",
+                                )
+                                for it in fin_only
+                            ]
+                        )
+                        for b in if_batches:
+                            rows.extend(b)
+        except Exception as exc:
+            logger.debug("[XBRL Integrated Financials %s] %s", sym, exc)
 
         # 2. Fall back to sparse BSE financials ONLY when NSE yielded nothing and
         #    no NSE filing was already completed. A BSE-first baseline would let
@@ -588,9 +708,16 @@ class XBRLScraper:
                     logger.debug("[BSE Fallback Financials %s] %s", sym, exc)
 
         if rows:
+            # Prefer richer XBRL-parsed rows over sparse JSON fallback rows when deduplicating.
+            df_rows = pd.DataFrame(rows)
+            df_rows["_xbrl_rank"] = df_rows["SourceURL"].astype(str).str.lower().str.endswith((".xml", ".html")).astype(int)
+            df_rows = df_rows.sort_values(
+                ["Symbol", "PeriodEnd", "PeriodType", "_xbrl_rank", "FilingDate"],
+                na_position="first",
+            ).drop(columns=["_xbrl_rank"])
             target = self.cfg.root_dir / "fundamentals" / "xbrl_financials.parquet"
             upsert_parquet_partition(
-                pd.DataFrame(rows),
+                df_rows,
                 target,
                 dedup_cols=["Symbol", "NatureOfReport", "PeriodType", "PeriodEnd"],
                 sort_cols=["Symbol", "PeriodEnd", "PeriodType", "FilingDate"],
@@ -607,8 +734,9 @@ class XBRLScraper:
         default_symbol: str,
         default_period: str,
         filing_date: str | None = None,
+        source_url: str = "https://www.nseindia.com/api/corporates-financial-results",
     ) -> dict | None:
-        to_dt = item.get("toDate") or item.get("periodEnd")
+        to_dt = item.get("toDate") or item.get("periodEnd") or item.get("qe_Date")
         from_dt = item.get("fromDate") or item.get("periodStart")
         if not to_dt:
             return None
@@ -638,6 +766,12 @@ class XBRLScraper:
             except Exception:
                 return s
 
+        f_dt = (
+            filing_date
+            or item.get("broadcast_Date")
+            or item.get("creation_Date")
+            or item.get("filingDate")
+        )
         nature = item.get("consolidated") or "Standalone"
         return {
             "Symbol": item.get("symbol") or default_symbol,
@@ -645,8 +779,8 @@ class XBRLScraper:
             "PeriodType": default_period,
             "PeriodStart": _iso_dt(from_dt),
             "PeriodEnd": _iso_dt(to_dt) or str(to_dt).strip(),
-            "FilingDate": str(filing_date).strip() if filing_date else None,
-            "SourceURL": "https://www.nseindia.com/api/corporates-financial-results",
+            "FilingDate": str(f_dt).strip() if f_dt else None,
+            "SourceURL": source_url,
             "Sales_Cr": round(inc_lakhs / 100.0, 4) if inc_lakhs is not None else None,
             "PBT_Cr": round(pbt_lakhs / 100.0, 4) if pbt_lakhs is not None else None,
             "NetProfit_Cr": round(pat_lakhs / 100.0, 4) if pat_lakhs is not None else None,
@@ -888,9 +1022,17 @@ class XBRLScraper:
         )
         try:
             resp = await self.http.get(url, headers=BSE_API_HEADERS, prime_bse=True)
+            if _is_html_response(resp.text):
+                logger.debug("[BSE Shareholding %s] Skipping HTML/XHTML error response", scrip_code)
+                return
             if resp.status_code != 200 or not resp.text.strip().startswith("{"):
                 return
-            table = resp.json().get("Table", [])
+            payload = resp.json()
+            if not isinstance(payload, dict):
+                return
+            table = payload.get("Table", [])
+            if not isinstance(table, list):
+                return
         except Exception as exc:
             logger.debug("[BSE Shareholding %s] %s", scrip_code, exc)
             return

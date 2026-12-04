@@ -2,17 +2,19 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-from datetime import datetime
+from datetime import date, datetime
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
-from datalake.config import IST, LakeConfig
+from datalake.config import IST, LakeConfig, today_ist
 from datalake.state import StateStore
 from datalake.storage import (
     _is_numeric_col,
     read_table_safe,
+    sanitize_for_parquet,
     upsert_parquet_partition,
     write_parquet_atomic,
 )
@@ -227,6 +229,7 @@ class LakeDoctor:
 
     def run_full_check_and_repair(self) -> dict[str, int]:
         self.cfg.ensure_dirs()
+        self.last_schemas_healed = 0
         stats = {
             "tmp_files_cleaned": 0,
             "corrupt_parquets_removed": 0,
@@ -315,6 +318,18 @@ class LakeDoctor:
 
             if not df.empty:
                 modified = False
+                # 0. Drop junk Unnamed: columns (e.g. trailing CSV commas in legacy fao_participant_oi/vol)
+                unnamed_cols = [c for c in df.columns if str(c).strip().startswith("Unnamed:")]
+                if unnamed_cols:
+                    logger.info("[Doctor] Dropping %d junk Unnamed: column(s) in %s", len(unnamed_cols), pq_path.name)
+                    df = df.drop(columns=unnamed_cols)
+                    modified = True
+                if pq_path.name.startswith(("fao_participant_oi_", "fao_participant_vol_")):
+                    stripped_cols = [str(c).strip() for c in df.columns]
+                    if stripped_cols != list(df.columns):
+                        df = df.copy()
+                        df.columns = stripped_cols
+                        modified = True
                 # 1. Domain Invariant: OHLC Geometry, Positive Finite Close, & Non-Negative Volume/Turnover
                 if all(c in df.columns for c in ("Open", "High", "Low", "Close")):
                     close_num = pd.to_numeric(df["Close"], errors="coerce")
@@ -361,7 +376,9 @@ class LakeDoctor:
                 )
                 if needs_schema_heal:
                     logger.info("[Doctor] Healing schema/invariants in %s", pq_path.name)
-                    write_parquet_atomic(df, pq_path)
+                    df = sanitize_for_parquet(df)
+                    write_parquet_atomic(df, pq_path, already_sanitized=True)
+                    self.last_schemas_healed += 1
 
                 rel_pq = pq_path.relative_to(self.cfg.root_dir).as_posix()
                 if rel_pq in _sym_targets:
@@ -658,4 +675,238 @@ class LakeDoctor:
             "unexplained_price_jumps": len(all_jumps),
             "likely_missing_actions": likely_missing,
             "jump_examples": all_jumps.head(max_jump_examples).to_dict("records") if not all_jumps.empty else [],
+        }
+
+    def audit_completeness(
+        self,
+        start_year: int = 2000,
+        end_year: int | None = None,
+        *,
+        stale_days: int = 30,
+    ) -> dict[str, Any]:
+        """
+        Standalone completeness, freshness, and schema-drift audit across all 17 datalake categories.
+        Returns per-category metrics (`files`, `earliest_date`, `latest_date`, `missing_years`,
+        `schema_variants`, `row_count`, `status`, `issues`) plus a top-level summary and `p0_issues`.
+        """
+        import pyarrow as pa
+        import pyarrow.parquet as pq_mod
+
+        today = today_ist()
+        eff_end_year = int(end_year) if end_year is not None else today.year
+        check_staleness = eff_end_year >= today.year
+
+        # (category_key, glob_pattern, is_yearly, inception_year, date_cols, stale_limit)
+        specs: list[tuple[str, str, bool, int | None, tuple[str, ...], int | None]] = [
+            ("equities_nse", "equities/nse_cm_*.parquet", True, 2000, ("Date",), stale_days),
+            ("equities_bse", "equities/bse_cm_*.parquet", True, 2006, ("Date",), stale_days),
+            ("fo_nse", "derivatives/nse_fo_*.parquet", True, 2000, ("Date",), stale_days),
+            ("fo_bse", "derivatives/bse_fo_*.parquet", True, 2024, ("Date",), stale_days),
+            ("indices_30y", "indices/nifty_30y_ohlc_tri_pe.parquet", False, 2000, ("Date",), stale_days),
+            ("indices_daily", "indices/ind_close_all_*.parquet", True, 2012, ("Date",), stale_days),
+            ("amfi_nav", "mutual_funds/amfi_nav_*.parquet", True, 2006, ("Date",), stale_days),
+            ("participant_oi", "flows/fao_participant_oi_*.parquet", True, 2012, ("Date",), stale_days),
+            ("participant_vol", "flows/fao_participant_vol_*.parquet", True, 2012, ("Date",), stale_days),
+            ("cash_fii_dii", "flows/cash_fii_dii_flows.parquet", False, None, ("Date",), stale_days),
+            ("bulk_block_deals", "deals/bulk_block_deals.parquet", False, 2005, ("Date",), stale_days),
+            ("insider_pit", "deals/insider_trading_pit.parquet", False, 2018, ("Date", "date", "FilingTimestamp"), stale_days),
+            ("short_selling", "deals/short_selling.parquet", False, None, ("Date",), stale_days),
+            ("xbrl_financials", "fundamentals/xbrl_financials.parquet", False, None, ("PeriodEnd", "FilingDate", "Date"), max(stale_days, 180)),
+            ("shareholding", "shareholding/*.parquet", False, None, ("QuarterEnd", "Date"), max(stale_days, 180)),
+            ("corporate_actions", "actions/*.parquet", False, 2000, ("ExDate", "MeetingDate", "Date"), stale_days),
+            ("universe_masters", "universe/*.parquet", False, None, ("Date", "ChangeDate", "SnapshotDate"), None),
+        ]
+
+        datasets: dict[str, dict[str, Any]] = {}
+        p0_issues: list[str] = []
+
+        def _extract_file_dates(
+            pq_path: Path,
+            pf: Any,
+            candidate_cols: tuple[str, ...],
+            need_all_years: bool,
+        ) -> tuple[date | None, date | None, set[int]]:
+            date_col = next((c for c in candidate_cols if c in pf.schema.names), None)
+            if date_col is None or pf.metadata.num_rows == 0:
+                return None, None, set()
+
+            if not need_all_years and pf.num_row_groups > 0:
+                col_idx = pf.schema_arrow.get_field_index(date_col)
+                field_type = pf.schema_arrow.field(col_idx).type if col_idx >= 0 else None
+                if field_type is not None and (
+                    pa.types.is_timestamp(field_type) or pa.types.is_date(field_type)
+                ):
+                    mins, maxes = [], []
+                    for rg_i in range(pf.num_row_groups):
+                        col_meta = pf.metadata.row_group(rg_i).column(col_idx)
+                        if col_meta.is_stats_set and col_meta.statistics.has_min_max:
+                            if col_meta.statistics.min is not None:
+                                mins.append(col_meta.statistics.min)
+                            if col_meta.statistics.max is not None:
+                                maxes.append(col_meta.statistics.max)
+                    if mins and maxes:
+                        min_ts = pd.to_datetime(min(mins), errors="coerce")
+                        max_ts = pd.to_datetime(max(maxes), errors="coerce")
+                        if pd.notna(min_ts) and pd.notna(max_ts):
+                            return min_ts.date(), max_ts.date(), set()
+
+            d_df = pd.read_parquet(pq_path, columns=[date_col])
+            if d_df.empty:
+                return None, None, set()
+            ts = pd.to_datetime(d_df[date_col], format="mixed", errors="coerce").dropna()
+            if ts.empty:
+                return None, None, set()
+            yrs = set(int(y) for y in ts.dt.year.unique()) if need_all_years else set()
+            return ts.min().date(), ts.max().date(), yrs
+
+        for cat_name, glob_pat, is_yearly, inception_yr, date_cols, stale_limit in specs:
+            matched_files = sorted(self.cfg.root_dir.glob(glob_pat))
+            issues: list[str] = []
+            row_count = 0
+            earliest: date | None = None
+            latest: date | None = None
+            schema_sigs: set[tuple[tuple[str, str], ...]] = set()
+            found_years: set[int] = set()
+            need_all_years = (not is_yearly) and (inception_yr is not None)
+
+            for pq_path in matched_files:
+                try:
+                    pf = pq_mod.ParquetFile(pq_path)
+                except Exception as exc:  # noqa: BLE001
+                    msg = f"Unreadable/corrupt parquet {pq_path.name}: {exc}"
+                    issues.append(msg)
+                    p0_issues.append(f"{cat_name}: {msg}")
+                    continue
+
+                n_rows = int(pf.metadata.num_rows)
+                row_count += n_rows
+                arrow_schema = pf.schema_arrow
+                sig = tuple((field.name, str(field.type)) for field in arrow_schema)
+                schema_sigs.add(sig)
+
+                # Flag junk Unnamed: columns
+                unnamed = [f.name for f in arrow_schema if f.name.strip().startswith("Unnamed:")]
+                if unnamed:
+                    msg = f"Junk Unnamed: columns in {pq_path.name}: {unnamed}"
+                    issues.append(msg)
+                    p0_issues.append(f"{cat_name}: {msg}")
+
+                # Flag string-typed numeric columns (e.g. legacy fao_participant_oi/vol corruption)
+                str_num_cols = [
+                    f.name
+                    for f in arrow_schema
+                    if _is_numeric_col(f.name)
+                    and (pa.types.is_string(f.type) or pa.types.is_large_string(f.type))
+                ]
+                if str_num_cols:
+                    msg = f"String-typed numeric columns in {pq_path.name}: {str_num_cols[:5]}"
+                    issues.append(msg)
+                    p0_issues.append(f"{cat_name}: {msg}")
+
+                if is_yearly:
+                    yr_token = pq_path.stem.split("_")[-1]
+                    if yr_token.isdigit() and len(yr_token) == 4:
+                        found_years.add(int(yr_token))
+
+                try:
+                    f_min, f_max, f_yrs = _extract_file_dates(pq_path, pf, date_cols, need_all_years)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("[Audit] Date scan failed for %s: %s", pq_path.name, exc)
+                    f_min, f_max, f_yrs = None, None, set()
+
+                if f_min is not None and (earliest is None or f_min < earliest):
+                    earliest = f_min
+                if f_max is not None and (latest is None or f_max > latest):
+                    latest = f_max
+                if need_all_years:
+                    found_years.update(f_yrs)
+
+            # Compute missing_years relative to dataset inception or start_year
+            missing_years: list[int] = []
+            if inception_yr is not None:
+                eff_start = max(int(start_year), inception_yr)
+                if eff_start <= eff_end_year:
+                    expected_years = set(range(eff_start, eff_end_year + 1))
+                    missing_years = sorted(expected_years - found_years)
+
+            # Schema variants: only flag multi-schema drift across yearly partitions
+            schema_variants = len(schema_sigs) if is_yearly else (1 if matched_files else 0)
+            if is_yearly and schema_variants > 1:
+                msg = f"Multi-schema drift: {schema_variants} distinct schemas across {len(matched_files)} yearly partitions"
+                issues.append(msg)
+                p0_issues.append(f"{cat_name}: {msg}")
+
+            # Concrete category-specific checks
+            if not matched_files:
+                msg = "No parquet files found on disk"
+                issues.append(msg)
+                p0_issues.append(f"{cat_name}: {msg}")
+            elif row_count == 0:
+                msg = "All parquet files are empty (0 rows)"
+                issues.append(msg)
+                p0_issues.append(f"{cat_name}: {msg}")
+            else:
+                if missing_years:
+                    preview = missing_years[:10]
+                    suffix = "..." if len(missing_years) > 10 else ""
+                    msg = f"Missing {len(missing_years)} year(s): {preview}{suffix}"
+                    issues.append(msg)
+                    p0_issues.append(f"{cat_name}: {msg}")
+
+                if check_staleness and stale_limit is not None and latest is not None:
+                    age_days = (today - latest).days
+                    if age_days > stale_limit:
+                        msg = f"Stale data: latest_date {latest.isoformat()} is {age_days} days old (> {stale_limit}d)"
+                        issues.append(msg)
+                        p0_issues.append(f"{cat_name}: {msg}")
+
+                if cat_name == "universe_masters":
+                    sme_path = self.cfg.root_dir / "universe" / "nse_sme_master.parquet"
+                    if sme_path.exists():
+                        try:
+                            sme_rows = int(pq_mod.ParquetFile(sme_path).metadata.num_rows)
+                            if sme_rows < 50:
+                                msg = f"nse_sme_master has only {sme_rows} rows (< 50)"
+                                issues.append(msg)
+                                p0_issues.append(f"{cat_name}: {msg}")
+                        except Exception as exc:  # noqa: BLE001
+                            msg = f"nse_sme_master unreadable: {exc}"
+                            issues.append(msg)
+                            p0_issues.append(f"{cat_name}: {msg}")
+
+            if not matched_files or row_count == 0:
+                status = "missing"
+            elif issues:
+                status = "degraded"
+            else:
+                status = "healthy"
+
+            datasets[cat_name] = {
+                "files": len(matched_files),
+                "earliest_date": earliest.isoformat() if earliest else None,
+                "latest_date": latest.isoformat() if latest else None,
+                "missing_years": missing_years,
+                "schema_variants": schema_variants,
+                "row_count": row_count,
+                "status": status,
+                "issues": issues,
+            }
+
+        healthy_cnt = sum(1 for d in datasets.values() if d["status"] == "healthy")
+        degraded_cnt = sum(1 for d in datasets.values() if d["status"] == "degraded")
+        missing_cnt = sum(1 for d in datasets.values() if d["status"] == "missing")
+
+        return {
+            "start_year": int(start_year),
+            "end_year": eff_end_year,
+            "checked_at": datetime.now(IST).isoformat(),
+            "summary": {
+                "total_datasets": len(datasets),
+                "healthy": healthy_cnt,
+                "degraded": degraded_cnt,
+                "missing": missing_cnt,
+                "p0_issue_count": len(p0_issues),
+            },
+            "p0_issues": p0_issues,
+            "datasets": datasets,
         }

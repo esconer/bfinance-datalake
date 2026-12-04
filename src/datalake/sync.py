@@ -92,6 +92,29 @@ def compute_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+def _extract_max_year_date(series: pd.Series) -> str | None:
+    """Extract the latest fiscal/calendar year from a `Year` column (e.g. '2024-2025', '2024-25', 2025) as 'YYYY-03-31'."""
+    years: list[int] = []
+    for raw in series.dropna():
+        s = str(raw).strip()
+        if not s:
+            continue
+        m_short = re.search(r"((?:19|20)\d{2})\s*[-/]\s*(\d{2})(?!\d)", s)
+        if m_short:
+            y1 = int(m_short.group(1))
+            y2 = (y1 // 100) * 100 + int(m_short.group(2))
+            if y2 < y1:
+                y2 += 100
+            years.append(y2)
+            continue
+        found = [int(y) for y in re.findall(r"(?:19|20)\d{2}", s)]
+        if found:
+            years.append(max(found))
+    if not years:
+        return None
+    return f"{max(years):04d}-03-31"
+
+
 def build_manifest(data_dir: Path) -> dict:
     """
     Build `data/manifest.json` mapping each relative path (e.g. 'equities/nse_cm_2026.parquet')
@@ -108,7 +131,10 @@ def build_manifest(data_dir: Path) -> dict:
             pf = pq_mod.ParquetFile(pq)
             date_col = next(
                 (
-                    c for c in ("Date", "ExDate", "PeriodEnd", "QuarterEnd", "MeetingDate", "SnapshotDate", "FilingTimestamp", "ChangeDate", "date")
+                    c for c in (
+                        "Date", "ExDate", "PeriodEnd", "QuarterEnd", "MeetingDate",
+                        "SnapshotDate", "FilingTimestamp", "ChangeDate", "date", "Year",
+                    )
                     if c in pf.schema.names
                 ),
                 None,
@@ -118,7 +144,7 @@ def build_manifest(data_dir: Path) -> dict:
                 col_idx = pf.schema_arrow.get_field_index(date_col)
                 field_type = pf.schema_arrow.field(col_idx).type if col_idx >= 0 else None
                 import pyarrow as pa
-                if field_type is not None and (
+                if date_col != "Year" and field_type is not None and (
                     pa.types.is_timestamp(field_type) or pa.types.is_date(field_type)
                 ):
                     stat_maxes = []
@@ -133,9 +159,12 @@ def build_manifest(data_dir: Path) -> dict:
                 if max_dt_str is None:
                     d_df = pd.read_parquet(pq, columns=[date_col])
                     if not d_df.empty:
-                        max_ts = pd.to_datetime(d_df[date_col], format="mixed", errors="coerce").max()
-                        if pd.notna(max_ts):
-                            max_dt_str = max_ts.strftime("%Y-%m-%d")
+                        if date_col == "Year":
+                            max_dt_str = _extract_max_year_date(d_df[date_col])
+                        else:
+                            max_ts = pd.to_datetime(d_df[date_col], format="mixed", errors="coerce").max()
+                            if pd.notna(max_ts):
+                                max_dt_str = max_ts.strftime("%Y-%m-%d")
         except Exception as exc:  # noqa: BLE001
             logger.debug("[Manifest] Date watermark skipped for %s: %s", rel, exc)
         entry = {
@@ -1132,7 +1161,7 @@ async def pull_from_github_release(
             local_path = target_root / rel_path
             local_path.parent.mkdir(parents=True, exist_ok=True)
             tmp_path = local_path.with_name(f"{local_path.name}.dl.tmp")
-            
+
             for dl_attempt in range(4):
                 try:
                     async with sem:
@@ -1157,7 +1186,7 @@ async def pull_from_github_release(
                         if computed_sha != meta["sha256"]:
                             tmp_path.unlink(missing_ok=True)
                             raise RuntimeError(f"SHA-256 mismatch on downloaded asset {meta['asset_name']}")
-                        
+
                         # Windows-safe atomic replacement with retry
                         for attempt in range(5):
                             try:
@@ -1168,7 +1197,7 @@ async def pull_from_github_release(
                                     raise
                                 gc.collect()
                                 await asyncio.sleep(0.1 * (attempt + 1))
-                        
+
                         downloaded += 1
                         logger.info("[Lake Pull] Synced %s (%d KB)", rel_path, sz // 1024)
                         return

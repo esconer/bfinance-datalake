@@ -183,6 +183,68 @@ class UniverseAndActionsScraper:
         self.state = state
         self.cfg = cfg
 
+    @staticmethod
+    def _clean_sme_csv_frame(df: pd.DataFrame) -> pd.DataFrame:
+        """Strip disclaimer footer rows (e.g. `*...`) and empty symbols from SME_EQUITY_L.csv."""
+        out = df.copy()
+        out.columns = [str(c).strip() for c in out.columns]
+        out = out.loc[:, [c for c in out.columns if not c.startswith("Unnamed:")]]
+        if out.empty:
+            return out
+        sym_col = next((c for c in out.columns if c.upper() == "SYMBOL"), out.columns[0])
+        sym_s = out[sym_col].fillna("").astype(str).str.strip()
+        valid_mask = (sym_s != "") & (~sym_s.str.startswith("*")) & (sym_s.str.upper() != "NAN")
+        out = out.loc[valid_mask].copy()
+        if not out.empty:
+            out[sym_col] = out[sym_col].astype(str).str.strip().str.upper()
+            if sym_col != "SYMBOL":
+                out = out.rename(columns={sym_col: "SYMBOL"})
+            if "SERIES" in out.columns:
+                out["SERIES"] = out["SERIES"].fillna("SM").astype(str).str.strip().str.upper()
+            out = out.drop_duplicates(subset=["SYMBOL"], keep="first").reset_index(drop=True)
+        return out
+
+    @staticmethod
+    def _normalize_emerge_sme_payload(
+        payload: dict | list, csv_df: pd.DataFrame | None = None
+    ) -> pd.DataFrame:
+        """Normalize NSE `/api/live-analysis-emerge` payload into `nse_sme_master` schema."""
+        items = payload.get("data", []) if isinstance(payload, dict) else payload
+        if not isinstance(items, list) or not items:
+            return csv_df.copy() if csv_df is not None else pd.DataFrame()
+        rows = []
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            sym = str(it.get("symbol") or "").strip().upper()
+            if not sym or sym.startswith("*"):
+                continue
+            rows.append({
+                "SYMBOL": sym,
+                "SERIES": str(it.get("series") or "SM").strip().upper(),
+                "LastPrice": pd.to_numeric(it.get("lastPrice"), errors="coerce"),
+                "PreviousClose": pd.to_numeric(it.get("previousClose"), errors="coerce"),
+                "YearHigh": pd.to_numeric(it.get("yearHigh"), errors="coerce"),
+                "YearLow": pd.to_numeric(it.get("yearLow"), errors="coerce"),
+                "TotalTradedVolume": pd.to_numeric(it.get("totalTradedVolume"), errors="coerce"),
+                "TotalTradedValue": pd.to_numeric(it.get("totalTradedValue"), errors="coerce"),
+            })
+        if not rows:
+            return csv_df.copy() if csv_df is not None else pd.DataFrame()
+        emerge_df = pd.DataFrame(rows).drop_duplicates(subset=["SYMBOL"], keep="first").reset_index(drop=True)
+        if csv_df is not None and not csv_df.empty and "SYMBOL" in csv_df.columns:
+            meta_cols = [c for c in csv_df.columns if c not in emerge_df.columns or c == "SYMBOL"]
+            if len(meta_cols) > 1:
+                emerge_df = emerge_df.merge(
+                    csv_df[meta_cols].drop_duplicates(subset=["SYMBOL"], keep="first"),
+                    on="SYMBOL",
+                    how="left",
+                )
+            missing_csv = csv_df[~csv_df["SYMBOL"].isin(emerge_df["SYMBOL"])]
+            if not missing_csv.empty:
+                emerge_df = pd.concat([emerge_df, missing_csv], ignore_index=True)
+        return emerge_df.drop_duplicates(subset=["SYMBOL"], keep="first").reset_index(drop=True)
+
     async def sync_security_masters(self) -> None:
         for name, url in (
             ("nse_equity_master.parquet", "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv"),
@@ -192,6 +254,9 @@ class UniverseAndActionsScraper:
         ):
             target_path = self.cfg.root_dir / "universe" / name
             df_loaded = False
+            loaded_df: pd.DataFrame | None = None
+            loaded_bytes: bytes | None = None
+            loaded_url: str | None = None
             for fetch_url in (url, url.replace("https://nsearchives.nseindia.com", "https://www.nseindia.com")):
                 try:
                     use_prime = "www.nseindia.com" in fetch_url
@@ -202,15 +267,38 @@ class UniverseAndActionsScraper:
                     )
                     if resp.status_code == 200 and not resp.text.lstrip().startswith("<"):
                         df = pd.read_csv(io.StringIO(resp.text), on_bad_lines="skip")
-                        df.columns = [c.strip() for c in df.columns]
-                        df = df.loc[:, [c for c in df.columns if not (c.startswith("Unnamed:") and df[c].isna().all())]]
-                        write_parquet_atomic(df, target_path)
-                        self.state.record("security_master", name, "OK", len(df), resp.content, fetch_url)
+                        df.columns = [str(c).strip() for c in df.columns]
+                        # Strip ALL ragged `Unnamed:` columns (notably in `delisted.csv`).
+                        df = df.loc[:, [c for c in df.columns if not c.startswith("Unnamed:")]]
+                        if name == "nse_sme_master.parquet":
+                            df = self._clean_sme_csv_frame(df)
+                        loaded_df = df
+                        loaded_bytes = resp.content
+                        loaded_url = fetch_url
                         df_loaded = True
                         break
                 except Exception as exc:
                     logger.debug("[Security Master %s via %s] %s", name, fetch_url, exc)
-            if not df_loaded and not target_path.exists():
+
+            # NSE's static `SME_EQUITY_L.csv` is often truncated (<50 symbols); fall back to live Emerge API.
+            if name == "nse_sme_master.parquet" and (loaded_df is None or len(loaded_df) < 50):
+                emerge_url = "https://www.nseindia.com/api/live-analysis-emerge"
+                try:
+                    em_resp = await self.http.get(emerge_url, headers=NSE_API_HEADERS, prime_nse=True)
+                    if em_resp.status_code == 200 and em_resp.text.lstrip().startswith(("{", "[")):
+                        em_df = self._normalize_emerge_sme_payload(em_resp.json(), csv_df=loaded_df)
+                        if not em_df.empty and (loaded_df is None or len(em_df) > len(loaded_df)):
+                            loaded_df = em_df
+                            loaded_bytes = em_resp.content
+                            loaded_url = emerge_url
+                            df_loaded = True
+                except Exception as exc:
+                    logger.debug("[Security Master %s via live-analysis-emerge] %s", name, exc)
+
+            if df_loaded and loaded_df is not None:
+                write_parquet_atomic(loaded_df, target_path)
+                self.state.record("security_master", name, "OK", len(loaded_df), loaded_bytes, loaded_url)
+            elif not target_path.exists():
                 logger.warning("[Security Master %s] Skipped: exhausted endpoints", name)
 
         sym_chg_url = "https://nsearchives.nseindia.com/content/equities/symbolchange.csv"
@@ -430,6 +518,9 @@ class UniverseAndActionsScraper:
                 if isinstance(rows, list) and rows:
                     df = pd.DataFrame(rows)
                     df["ExDate"] = pd.to_datetime(df.get("exdate"), format="%Y%m%d", errors="coerce")
+                    drop_raw_ex = [c for c in df.columns if c.lower() == "exdate" and c != "ExDate"]
+                    if drop_raw_ex:
+                        df = df.drop(columns=drop_raw_ex)
                     parsed_cols = _normalize_action_frame(
                         pd.DataFrame([parse_action_purpose(p) for p in df.get("Purpose", [])])
                     )
@@ -444,7 +535,7 @@ class UniverseAndActionsScraper:
             upsert_parquet_partition(
                 _normalize_action_frame(pd.concat(frames, ignore_index=True)),
                 target,
-                dedup_cols=["scrip_code", "exdate", "Purpose"],
+                dedup_cols=["scrip_code", "ExDate", "Purpose"],
                 sort_cols=["scrip_code", "ExDate"],
                 row_group_size=2_000,
             )
@@ -482,6 +573,9 @@ class UniverseAndActionsScraper:
                         continue
                     df = pd.DataFrame(rows)
                     df["ExDate"] = pd.to_datetime(df.get("exDate"), format="%d-%b-%Y", errors="coerce")
+                    drop_raw_ex = [c for c in df.columns if c.lower() == "exdate" and c != "ExDate"]
+                    if drop_raw_ex:
+                        df = df.drop(columns=drop_raw_ex)
                     parsed_cols = _normalize_action_frame(
                         pd.DataFrame([parse_action_purpose(p) for p in df.get("subject", [])])
                     )
@@ -495,7 +589,7 @@ class UniverseAndActionsScraper:
                 upsert_parquet_partition(
                     _normalize_action_frame(pd.concat(frames, ignore_index=True)),
                     target,
-                    dedup_cols=["symbol", "series", "exDate", "subject"],
+                    dedup_cols=["symbol", "series", "ExDate", "subject"],
                     sort_cols=["symbol", "ExDate"],
                     row_group_size=2_000,
                 )

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
 import sys
 from datetime import date, timedelta
@@ -56,6 +57,20 @@ async def _resolve_published_eod_end(http: ResilientHTTPClient, requested_end: d
     return requested_end
 
 
+BACKFILL_DATASETS: frozenset[str] = frozenset({
+    "equities",
+    "fo",
+    "indices",
+    "amfi",
+    "participant_oi",
+    "participant_vol",
+    "deals",
+    "insider_pit",
+    "actions",
+    "xbrl",
+})
+
+
 async def run_backfill(
     cfg: LakeConfig,
     start: date,
@@ -63,10 +78,14 @@ async def run_backfill(
     include_fo: bool,
     include_amfi_history: bool,
     force: bool = False,
+    datasets: set[str] | None = None,
 ) -> None:
     cfg.ensure_dirs()
     LakeDoctor(cfg).run_full_check_and_repair()
     state = StateStore(cfg.state_db_path)
+
+    def _want(name: str) -> bool:
+        return datasets is None or name in datasets
 
     async with ResilientHTTPClient() as http:
         univ = UniverseAndActionsScraper(http, state, cfg)
@@ -77,36 +96,46 @@ async def run_backfill(
         dd = DealsAndDocumentsScraper(http, state, cfg)
         eod_end = await _resolve_published_eod_end(http, end)
 
-        logger.info("=== Step 1/6: Security Masters, Symbol Renames, PIT Nifty Constituents & 30Y Corporate Actions ===")
-        await univ.sync_security_masters()
-        await univ.sync_corporate_actions(start_year=max(1995, start.year), end_year=end.year, force=force)
+        if _want("actions"):
+            logger.info("=== Step 1/6: Security Masters, Symbol Renames, PIT Nifty Constituents & 30Y Corporate Actions ===")
+            await univ.sync_security_masters()
+            await univ.sync_corporate_actions(start_year=max(1995, start.year), end_year=end.year, force=force)
 
-        logger.info("=== Step 2/6: 30-Year Nifty Indices OHLC + TRI + P/E Bulk Backfill ===")
-        await indices.backfill_30y_bulk(start_date=start, end_date=eod_end, force=force)
-        await indices.sync_daily_snapshots(start_date=max(date(2012, 1, 2), start), end_date=eod_end)
+        if _want("indices"):
+            logger.info("=== Step 2/6: 30-Year Nifty Indices OHLC + TRI + P/E Bulk Backfill ===")
+            await indices.backfill_30y_bulk(start_date=start, end_date=eod_end, force=force)
+            await indices.sync_daily_snapshots(start_date=max(date(2012, 1, 2), start), end_date=eod_end)
 
-        logger.info("=== Step 3/6: NSE & BSE Daily Equity OHLCV + Delivery (%s -> %s) ===", start, eod_end)
-        await eq.sync_range(start_date=start, end_date=eod_end, exchanges=("NSE", "BSE"), force=force)
+        if _want("equities"):
+            logger.info("=== Step 3/6: NSE & BSE Daily Equity OHLCV + Delivery (%s -> %s) ===", start, eod_end)
+            await eq.sync_range(start_date=start, end_date=eod_end, exchanges=("NSE", "BSE"), force=force)
 
-        if include_fo:
+        if (datasets is None and include_fo) or (datasets is not None and "fo" in datasets):
             logger.info("=== Step 4/6: NSE & BSE F&O Futures + Option Chains (%s -> %s) ===", start, eod_end)
             await fo.sync_range(start_date=start, end_date=eod_end, exchanges=("NSE", "BSE"), force=force)
 
-        logger.info("=== Step 5/6: F&O Participant OI, Cash FII/DII, Bulk/Block Deals, Insider PIT & Concalls ===")
-        await ff.sync_participant_oi(start_date=max(date(2012, 1, 2), start), end_date=eod_end, force=force)
-        await ff.sync_participant_vol(start_date=max(date(2012, 1, 2), start), end_date=eod_end, force=force)
-        await dd.sync_cash_fii_dii_daily()
-        await dd.sync_bulk_and_block_deals()
-        await dd.backfill_historical_bulk_block_deals(start_year=max(2005, start.year), end_year=end.year, force=force)
-        await dd.sync_insider_trading_pit(start_date=max(date(2018, 1, 1), start), end_date=end, force=force)
-        await dd.sync_concalls_and_presentations(start_date=max(end - timedelta(days=365), start), end_date=end)
-        xbrl = XBRLScraper(http, state, cfg)
-        await xbrl.sync_recent_market_financials_nse()
+        if any(_want(k) for k in ("participant_oi", "participant_vol", "deals", "insider_pit", "xbrl")):
+            logger.info("=== Step 5/6: F&O Participant OI, Cash FII/DII, Bulk/Block Deals, Insider PIT & Concalls ===")
+            if _want("participant_oi"):
+                await ff.sync_participant_oi(start_date=max(date(2012, 1, 2), start), end_date=eod_end, force=force)
+            if _want("participant_vol"):
+                await ff.sync_participant_vol(start_date=max(date(2012, 1, 2), start), end_date=eod_end, force=force)
+            if _want("deals"):
+                await dd.sync_cash_fii_dii_daily()
+                await dd.sync_bulk_and_block_deals()
+                await dd.backfill_historical_bulk_block_deals(start_year=max(2005, start.year), end_year=end.year, force=force)
+                await dd.sync_concalls_and_presentations(start_date=start, end_date=end)
+            if _want("insider_pit"):
+                await dd.sync_insider_trading_pit(start_date=max(date(2018, 1, 1), start), end_date=end, force=force)
+            if _want("xbrl"):
+                xbrl = XBRLScraper(http, state, cfg)
+                await xbrl.sync_recent_market_financials_nse()
 
-        logger.info("=== Step 6/6: AMFI Mutual Fund NAVs ===")
-        await ff.sync_amfi_daily()
-        if include_amfi_history:
-            await ff.backfill_amfi_history(start_date=max(date(2006, 4, 1), start), end_date=end, force=force)
+        if _want("amfi"):
+            logger.info("=== Step 6/6: AMFI Mutual Fund NAVs ===")
+            await ff.sync_amfi_daily()
+            if include_amfi_history or (datasets is not None and "amfi" in datasets):
+                await ff.backfill_amfi_history(start_date=max(date(2006, 4, 1), start), end_date=end, force=force)
 
     LakeDoctor(cfg).run_full_check_and_repair()
 
@@ -225,7 +254,7 @@ async def run_pre2016_nse(cfg: LakeConfig, symbols: list[str], start_year: int, 
             await eq.backfill_nse_symbol_via_historical_or(sym, start_year=start_year, end_year=end_year)
 
 
-async def run_seed_cloud(cfg: LakeConfig, start_year: int = 2008, end_year: int = 2015, limit: int | None = None) -> None:
+async def run_seed_cloud(cfg: LakeConfig, start_year: int = 2000, end_year: int = 2015, limit: int | None = None) -> None:
     cfg.ensure_dirs()
     state = StateStore(cfg.state_db_path)
     async with ResilientHTTPClient() as http:
@@ -253,6 +282,29 @@ def print_status(cfg: LakeConfig) -> None:
     print("-" * 105)
 
 
+def print_audit_report(report: dict) -> None:
+    summary = report["summary"]
+    print(f"\nCompleteness Audit ({report['start_year']}..{report['end_year']}):")
+    print("-" * 118)
+    print(
+        f"{'Dataset':<20} | {'Status':<8} | {'Files':>5} | {'Rows':>12} | "
+        f"{'Earliest':<10} | {'Latest':<10} | {'Schemas':>7} | {'Missing Yrs':>11} | Issues"
+    )
+    print("-" * 118)
+    for name, meta in report["datasets"].items():
+        issues_str = "; ".join(meta["issues"]) if meta["issues"] else "-"
+        print(
+            f"{name:<20} | {meta['status']:<8} | {meta['files']:>5} | {meta['row_count']:>12,} | "
+            f"{str(meta['earliest_date'] or '-'):<10} | {str(meta['latest_date'] or '-'):<10} | "
+            f"{meta['schema_variants']:>7} | {len(meta['missing_years']):>11} | {issues_str}"
+        )
+    print("-" * 118)
+    print(
+        f"Summary: {summary['healthy']} healthy, {summary['degraded']} degraded, "
+        f"{summary['missing']} missing | P0 issues: {summary['p0_issue_count']}"
+    )
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="datalake", description="Complete Automated Indian Financial Data Lake")
     parser.add_argument("--data-dir", default="./data", help="Root directory for Parquet & SQLite state")
@@ -260,11 +312,16 @@ def main(argv: list[str] | None = None) -> None:
 
     # 1. backfill
     p_bf = sub.add_parser("backfill", help="Download & stitch full historical datasets (resumable)")
-    p_bf.add_argument("--start", default="2016-01-01", help="Start date YYYY-MM-DD")
+    p_bf.add_argument("--start", default="2000-01-01", help="Start date YYYY-MM-DD")
     p_bf.add_argument("--end", default=None, help="End date YYYY-MM-DD (default: today IST)")
     p_bf.add_argument("--include-fo", action="store_true", help="Also backfill daily NSE/BSE F&O Option Chains & Futures")
     p_bf.add_argument("--amfi-history", action="store_true", help="Also backfill 30-day AMFI NAV windows since 2006")
     p_bf.add_argument("--force", action="store_true", help="Force redownload even if partitions/indices are already complete on disk")
+    p_bf.add_argument(
+        "--datasets",
+        default=None,
+        help="Optional comma-separated dataset filter (equities,fo,indices,amfi,participant_oi,participant_vol,deals,insider_pit,actions,xbrl)",
+    )
 
     # 2. daily
     p_dy = sub.add_parser("daily", help="Incremental daily update from last watermark to today IST")
@@ -288,13 +345,20 @@ def main(argv: list[str] | None = None) -> None:
 
     # 5. seed-cloud
     p_sc = sub.add_parser("seed-cloud", help="Cloud-native 2000-2015 NSE backfill via Upstox public V3 CDN")
-    p_sc.add_argument("--start-year", type=int, default=2008)
+    p_sc.add_argument("--start-year", type=int, default=2000)
     p_sc.add_argument("--end-year", type=int, default=2015)
     p_sc.add_argument("--limit", type=int, default=None)
 
     # 6. doctor
     p_doc_cmd = sub.add_parser("doctor", help="Verify Parquet integrity, purge truncated days, and reconcile state.db")
     p_doc_cmd.add_argument("--strict", action="store_true", help="Exit non-zero if data quality audit flags VWAP anomalies or likely missing corporate actions")
+
+    # 6b. audit
+    p_aud = sub.add_parser("audit", help="Run 2000-2026 completeness, freshness, and schema-drift audit across all datasets")
+    p_aud.add_argument("--start-year", type=int, default=2000, help="Start year for completeness audit (default: 2000)")
+    p_aud.add_argument("--end-year", type=int, default=None, help="End year for completeness audit (default: current IST year)")
+    p_aud.add_argument("--strict", action="store_true", help="Exit non-zero if any dataset has P0 issues")
+    p_aud.add_argument("--json", action="store_true", dest="as_json", help="Emit full audit report as JSON")
 
     # 7. status
     sub.add_parser("status", help="Show watermark & row counts across all datasets")
@@ -335,7 +399,26 @@ def main(argv: list[str] | None = None) -> None:
             parser.error(f"Invalid ISO date: {exc}")
         if start_dt > end_dt:
             parser.error(f"--start ({start_dt}) must not be after --end ({end_dt})")
-        asyncio.run(run_backfill(cfg, start_dt, end_dt, args.include_fo, args.amfi_history, force=args.force))
+        selected_datasets: set[str] | None = None
+        if args.datasets:
+            selected_datasets = {d.strip().lower() for d in args.datasets.split(",") if d.strip()}
+            unknown = sorted(selected_datasets - BACKFILL_DATASETS)
+            if unknown:
+                parser.error(
+                    f"Unknown --datasets value(s): {', '.join(unknown)}. "
+                    f"Valid choices: {', '.join(sorted(BACKFILL_DATASETS))}"
+                )
+        asyncio.run(
+            run_backfill(
+                cfg,
+                start_dt,
+                end_dt,
+                args.include_fo,
+                args.amfi_history,
+                force=args.force,
+                datasets=selected_datasets,
+            )
+        )
         print_status(cfg)
     elif args.cmd == "daily":
         asyncio.run(run_daily_update(cfg, args.lookback_days, include_fo=not args.no_fo))
@@ -362,6 +445,14 @@ def main(argv: list[str] | None = None) -> None:
         print("Doctor Quality Audit:", {k: v for k, v in quality.items() if k != "jump_examples"})
         print_status(cfg)
         if args.strict and (quality["vwap_unit_anomalies"] > 0 or quality["likely_missing_actions"] > 0):
+            sys.exit(1)
+    elif args.cmd == "audit":
+        report = LakeDoctor(cfg).audit_completeness(start_year=args.start_year, end_year=args.end_year)
+        if args.as_json:
+            print(json.dumps(report, indent=2, default=str))
+        else:
+            print_audit_report(report)
+        if args.strict and report["summary"]["p0_issue_count"] > 0:
             sys.exit(1)
     elif args.cmd == "status":
         print_status(cfg)
