@@ -416,7 +416,7 @@ def main(argv: list[str] | None = None) -> None:
     p_xb.add_argument("--limit", type=int, default=None, help="Optional cap when running --all-market")
     p_xb.add_argument("--force", action="store_true", help="Force re-sync even if symbols already completed in state.db")
     p_xb.add_argument("--upgrade-sparse", action="store_true", help="Re-sync symbols that only have sparse BSE P&L rows (no Balance Sheet)")
-    p_xb.add_argument("--comprehensive", action="store_true", help="Also run 12Y Balance Sheet & Cash Flow fallback (NSE XBRL + BSE + Screener)")
+    p_xb.add_argument("--comprehensive", action="store_true", help="Sync full official NSE XBRL + BSE filings (P&L, Balance Sheet & Cash Flow)")
 
     # 3b. financials
     p_fin = sub.add_parser("financials", help="Pull complete P&L, Balance Sheet & Cash Flow for a symbol via XBRL")

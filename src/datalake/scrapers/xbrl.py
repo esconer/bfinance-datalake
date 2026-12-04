@@ -109,11 +109,6 @@ UNSCALED_TAGS = {
     "CapitalAdequacyRatio",
 }
 
-SCREENER_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)",
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    "Accept-Language": "en-US,en;q=0.9",
-}
 
 
 def _is_valid_xbrl_url(url: str | None) -> bool:
@@ -991,209 +986,15 @@ class XBRLScraper:
 
         return out_list
 
-    @staticmethod
-    def _parse_screener_period_header(hdr: str, is_annual: bool) -> tuple[str | None, str | None, str | None]:
-        """Parse Screener.in column headers like 'Mar 2026' or 'Sep 2026' into (PeriodType, PeriodStart, PeriodEnd)."""
-        h = str(hdr or "").strip()
-        if not h or h.upper() == "TTM":
-            return None, None, None
-        try:
-            dt = pd.to_datetime("01 " + h, format="%d %b %Y", errors="coerce")
-            if pd.isna(dt):
-                return None, None, None
-            end_dt = (dt + pd.offsets.MonthEnd(1)).date()
-            if is_annual:
-                start_dt = (end_dt.replace(year=end_dt.year - 1) + pd.Timedelta(days=1))
-                return "Annual", start_dt.isoformat(), end_dt.isoformat()
-            start_dt = (dt - pd.DateOffset(months=2)).date().replace(day=1)
-            return "Quarterly", start_dt.isoformat(), end_dt.isoformat()
-        except Exception:
-            return None, None, None
-
-    @classmethod
-    def parse_screener_financials_html(
-        cls,
-        html_text: str,
-        symbol: str,
-        nature_of_report: str = "Consolidated",
-        source_url: str = "",
-    ) -> list[dict]:
-        """
-        Parse Screener.in HTML tables (#quarters, #profit-loss, #balance-sheet, #cash-flow)
-        into normalized rows matching `fundamentals/xbrl_financials.parquet` schema.
-        """
-        if not html_text or not html_text.strip():
-            return []
-        doc = etree.HTML(html_text)
-        if doc is None:
-            return []
-        sym = symbol.strip().upper()
-
-        def _clean_label(raw: str) -> str:
-            first_line = str(raw or "").replace("\xa0", " ").splitlines()[0].strip()
-            return first_line.rstrip("+").strip().lower()
-
-        def _extract_section(sec_id: str) -> tuple[list[str], dict[str, list[float]]]:
-            sec = doc.xpath(f"//section[@id='{sec_id}']")
-            if not sec:
-                return [], {}
-            headers = ["".join(th.itertext()).strip() for th in sec[0].xpath(".//thead//th")]
-            if len(headers) < 2:
-                return [], {}
-            col_headers = headers[1:]
-            rows_map: dict[str, list[float]] = {}
-            for tr in sec[0].xpath(".//tbody/tr"):
-                tds = ["".join(td.itertext()).strip() for td in tr.xpath("./td")]
-                if len(tds) < 2:
-                    continue
-                lbl = _clean_label(tds[0])
-                if not lbl or lbl in ("raw pdf", "pdf"):
-                    continue
-                vals = [_safe_float(v.replace("%", "")) for v in tds[1 : len(col_headers) + 1]]
-                rows_map[lbl] = vals
-            return col_headers, rows_map
-
-        pl_row_map = {
-            "sales": "Sales_Cr",
-            "revenue": "Sales_Cr",
-            "expenses": "Expenses_Cr",
-            "operating profit": "OperatingProfit_Cr",
-            "financing profit": "OperatingProfit_Cr",
-            "other income": "OtherIncome_Cr",
-            "interest": "Interest_Cr",
-            "depreciation": "Depreciation_Cr",
-            "profit before tax": "PBT_Cr",
-            "net profit": "NetProfit_Cr",
-            "eps in rs": "BasicEPS_Rs",
-        }
-        bs_row_map = {
-            "equity capital": "EquityCapital_Cr",
-            "reserves": "Reserves_Cr",
-            "borrowings": "Borrowings_Cr",
-            "other liabilities": "OtherLiabilities_Cr",
-            "total liabilities": "TotalLiabilitiesAndEquity_Cr",
-            "fixed assets": "FixedAssets_Cr",
-            "cwip": "CWIP_Cr",
-            "investments": "NonCurrentInvestments_Cr",
-            "other assets": "OtherAssets_Cr",
-            "total assets": "TotalAssets_Cr",
-            "deposits": "Deposits_Cr",
-        }
-        cf_row_map = {
-            "cash from operating activity": "CFO_Cr",
-            "cash from investing activity": "CFI_Cr",
-            "cash from financing activity": "CFF_Cr",
-            "net cash flow": "NetCashFlow_Cr",
-            "free cash flow": "FCF_Cr",
-        }
-
-        annual_by_end: dict[str, dict] = {}
-        quarterly_by_end: dict[str, dict] = {}
-
-        def _ensure_rec(bucket: dict[str, dict], ptype: str, pstart: str | None, pend: str) -> dict:
-            return bucket.setdefault(
-                pend,
-                {
-                    "Symbol": sym,
-                    "NatureOfReport": nature_of_report,
-                    "PeriodType": ptype,
-                    "PeriodStart": pstart,
-                    "PeriodEnd": pend,
-                    "FilingDate": pend,
-                    "Source": "SCREENER_HTML",
-                    "SourceURL": source_url,
-                },
-            )
-
-        # 1. Quarterly P&L
-        q_hdrs, q_rows = _extract_section("quarters")
-        for idx, h in enumerate(q_hdrs):
-            ptype, pstart, pend = cls._parse_screener_period_header(h, is_annual=False)
-            if not ptype or not pend:
-                continue
-            rec = _ensure_rec(quarterly_by_end, ptype, pstart, pend)
-            for lbl, col in pl_row_map.items():
-                vals = q_rows.get(lbl)
-                if vals and idx < len(vals) and math.isfinite(vals[idx]):
-                    rec[col] = vals[idx]
-            if "BasicEPS_Rs" in rec:
-                rec["EPS_Rs"] = rec["BasicEPS_Rs"]
-
-        # 2. Annual P&L
-        pl_hdrs, pl_rows = _extract_section("profit-loss")
-        for idx, h in enumerate(pl_hdrs):
-            ptype, pstart, pend = cls._parse_screener_period_header(h, is_annual=True)
-            if not ptype or not pend:
-                continue
-            rec = _ensure_rec(annual_by_end, ptype, pstart, pend)
-            for lbl, col in pl_row_map.items():
-                vals = pl_rows.get(lbl)
-                if vals and idx < len(vals) and math.isfinite(vals[idx]):
-                    rec[col] = vals[idx]
-            if "BasicEPS_Rs" in rec:
-                rec["EPS_Rs"] = rec["BasicEPS_Rs"]
-
-        # 3. Balance Sheet (merge into matching Annual period, else matching Quarterly period)
-        bs_hdrs, bs_rows = _extract_section("balance-sheet")
-        for idx, h in enumerate(bs_hdrs):
-            _, pstart_a, pend = cls._parse_screener_period_header(h, is_annual=True)
-            if not pend:
-                continue
-            if pend in annual_by_end:
-                rec = annual_by_end[pend]
-            elif pend in quarterly_by_end:
-                rec = quarterly_by_end[pend]
-            else:
-                rec = _ensure_rec(annual_by_end, "Annual", pstart_a, pend)
-            for lbl, col in bs_row_map.items():
-                vals = bs_rows.get(lbl)
-                if vals and idx < len(vals) and math.isfinite(vals[idx]):
-                    rec[col] = vals[idx]
-            if "Borrowings_Cr" in rec:
-                rec["TotalBorrowings_Cr"] = rec["Borrowings_Cr"]
-
-        # 4. Cash Flow (merge into Annual periods)
-        cf_hdrs, cf_rows = _extract_section("cash-flow")
-        for idx, h in enumerate(cf_hdrs):
-            ptype, pstart, pend = cls._parse_screener_period_header(h, is_annual=True)
-            if not ptype or not pend:
-                continue
-            rec = _ensure_rec(annual_by_end, ptype, pstart, pend)
-            for lbl, col in cf_row_map.items():
-                vals = cf_rows.get(lbl)
-                if vals and idx < len(vals) and math.isfinite(vals[idx]):
-                    rec[col] = vals[idx]
-            if "CFO_Cr" in rec:
-                rec["OperatingCashFlow_Cr"] = rec["CFO_Cr"]
-            if "CFI_Cr" in rec:
-                rec["InvestingCashFlow_Cr"] = rec["CFI_Cr"]
-            if "CFF_Cr" in rec:
-                rec["FinancingCashFlow_Cr"] = rec["CFF_Cr"]
-            if "CFO_Cr" in rec and "FCF_Cr" in rec and "Capex_Cr" not in rec:
-                rec["Capex_Cr"] = round(rec["CFO_Cr"] - rec["FCF_Cr"], 4)
-
-        out: list[dict] = []
-        for bucket in (annual_by_end, quarterly_by_end):
-            for rec in bucket.values():
-                has_data = any(
-                    k in rec
-                    for k in ("Sales_Cr", "NetProfit_Cr", "TotalAssets_Cr", "Reserves_Cr", "CFO_Cr")
-                )
-                if has_data:
-                    out.append(rec)
-        return out
-
     async def sync_symbol_financials_comprehensive(
         self,
         symbol: str,
         scrip_code: str | None = None,
     ) -> dict:
         """
-        Comprehensive financial sync combining:
-        (a) NSE Integrated Filing + legacy XBRL (P&L + BS + CF),
-        (b) BSE GetReportNewFor_Result/w (when scrip_code provided), and
-        (c) Screener.in consolidated/standalone HTML P&L + BS + CF fallback
-            whenever XBRL has < 4 annual Balance Sheet or Cash Flow periods.
+        Comprehensive primary-exchange financial sync combining ONLY official filings:
+        (a) NSE Integrated Filing + legacy XBRL (P&L + Balance Sheet + Cash Flow), and
+        (b) BSE GetReportNewFor_Result/w + PeerGp/w (auto-resolving scrip_code if omitted).
         """
         sym = symbol.strip().upper()
         target = self.cfg.root_dir / "fundamentals" / "xbrl_financials.parquet"
@@ -1206,11 +1007,12 @@ class XBRLScraper:
         except Exception as exc:
             logger.debug("[Comprehensive Financials NSE %s] %s", sym, exc)
 
-        # (b) BSE GetReportNewFor_Result/w when scrip_code provided
+        # (b) BSE Official Results API (auto-resolve scrip_code if omitted)
+        resolved_scrip = str(scrip_code).strip() if scrip_code else self._resolve_bse_scrip_for_symbol(sym)
         bse_rows = 0
-        if scrip_code:
+        if resolved_scrip:
             try:
-                bse_rows = await self.sync_symbol_financials_bse(str(scrip_code), sym)
+                bse_rows = await self.sync_symbol_financials_bse(str(resolved_scrip), sym)
                 if bse_rows > 0:
                     sources_used.append("BSE_API")
             except Exception as exc:
@@ -1231,55 +1033,6 @@ class XBRLScraper:
             cf_mask = sub[cf_cols].notna().any(axis=1) if cf_cols else pd.Series(False, index=sub.index)
             return int(sub.loc[bs_mask, "PeriodEnd"].nunique()), int(sub.loc[cf_mask, "PeriodEnd"].nunique())
 
-        existing_df = read_table_safe(target) if target.exists() else pd.DataFrame()
-        ann_bs, ann_cf = _count_annual_bs_cf(existing_df)
-
-        # (c) Screener.in consolidated -> standalone fallback if < 4 annual BS or CF periods
-        screener_rows: list[dict] = []
-        if ann_bs < 4 or ann_cf < 4:
-            for nature, url in (
-                ("Consolidated", f"https://www.screener.in/company/{sym}/consolidated/"),
-                ("Standalone", f"https://www.screener.in/company/{sym}/"),
-            ):
-                try:
-                    resp = await self.http.get(url, headers=SCREENER_HEADERS, timeout=20.0)
-                    if resp.status_code == 200 and resp.text:
-                        parsed = self.parse_screener_financials_html(
-                            resp.text, symbol=sym, nature_of_report=nature, source_url=url
-                        )
-                        if parsed:
-                            screener_rows = parsed
-                            sources_used.append(f"SCREENER_HTML:{nature}")
-                            break
-                except Exception as exc:
-                    logger.debug("[Comprehensive Financials Screener %s %s] %s", sym, nature, exc)
-
-        if screener_rows:
-            scr_df = pd.DataFrame(screener_rows)
-            key_cols = ["Symbol", "NatureOfReport", "PeriodType", "PeriodEnd"]
-            if not existing_df.empty and all(c in existing_df.columns for c in key_cols):
-                # Merge without clobbering existing non-null XBRL columns:
-                # combine_first gives priority to existing_df values while filling NaN gaps from scr_df.
-                all_cols = list(dict.fromkeys(list(existing_df.columns) + list(scr_df.columns)))
-                ex_idx = existing_df.reindex(columns=all_cols).set_index(key_cols)
-                ex_idx = ex_idx[~ex_idx.index.duplicated(keep="last")]
-                sc_idx = scr_df.reindex(columns=all_cols).set_index(key_cols)
-                sc_idx = sc_idx[~sc_idx.index.duplicated(keep="last")]
-                merged = ex_idx.combine_first(sc_idx).reset_index()
-            else:
-                merged = scr_df
-            # Guarantee zero +/-Inf corruption across numeric columns
-            num_cols = merged.select_dtypes(include=["number"]).columns
-            if len(num_cols) > 0:
-                merged[num_cols] = merged[num_cols].replace([float("inf"), float("-inf")], float("nan"))
-            upsert_parquet_partition(
-                merged,
-                target,
-                dedup_cols=key_cols,
-                sort_cols=["Symbol", "PeriodEnd", "PeriodType", "FilingDate"],
-            )
-            self.state.record("xbrl_financials_symbol", sym, "OK", len(merged))
-
         final_df = read_table_safe(target) if target.exists() else pd.DataFrame()
         final_bs, final_cf = _count_annual_bs_cf(final_df)
         sym_rows = (
@@ -1293,7 +1046,6 @@ class XBRLScraper:
             "annual_bs_periods": final_bs,
             "annual_cf_periods": final_cf,
             "bse_rows": bse_rows,
-            "screener_rows": len(screener_rows),
             "sources": sources_used,
         }
 
