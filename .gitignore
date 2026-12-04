@@ -87,8 +87,16 @@ Thumbs.db
 
 # Agent Customizations & Local Rules
 .agents/
+.claude/
+.clinerules/
+.gemini/
+.github/copilot-instructions.md
+.rules
 GEMINI.md
 AGENTS.md
+CLAUDE.md
+.mcp.json
+opencode.json
 
 # user added
 .scratch/
