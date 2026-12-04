@@ -20,6 +20,8 @@ dependencies = [
     "pyarrow>=16.0.0",
     "lxml>=5.2.0",
     "duckdb",
+    "xlrd>=2.0.1",
+    "openpyxl>=3.1.0",
 ]
 
 [project.urls]

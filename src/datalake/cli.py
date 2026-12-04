@@ -137,10 +137,15 @@ async def run_backfill(
                 await xbrl.sync_recent_market_financials_nse()
 
         if _want("amfi"):
-            logger.info("=== Step 6/6: AMFI Mutual Fund NAVs ===")
+            logger.info("=== Step 6/6: AMFI Mutual Fund NAVs & Monthly AUM ===")
             await ff.sync_amfi_daily()
             if include_amfi_history or (datasets is not None and "amfi" in datasets):
                 await ff.backfill_amfi_history(start_date=max(date(2006, 4, 1), start), end_date=end, force=force)
+                if hasattr(ff, "sync_amfi_monthly_aum"):
+                    try:
+                        await ff.sync_amfi_monthly_aum(start_year=max(2018, start.year), force=force)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("[AMFI Monthly AUM] Backfill skipped: %s", exc)
 
         if _want("macro"):
             logger.info("=== Macro & FX: RBI Reference FX Rates & India Macro Rates ===")
@@ -243,6 +248,11 @@ async def run_daily_update(cfg: LakeConfig, lookback_days: int = 7, include_fo: 
         await xbrl_scraper.sync_recent_market_financials_nse()
         await xbrl_scraper.sync_all_market(max_companies=35, force=False)
         await ff.sync_amfi_daily()
+        if hasattr(ff, "sync_amfi_monthly_aum"):
+            try:
+                await ff.sync_amfi_monthly_aum(start_year=max(2018, today.year - 1), max_months=3)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("[AMFI Monthly AUM] Daily sync skipped: %s", exc)
         try:
             from datalake.scrapers.macro import MacroScraper
 

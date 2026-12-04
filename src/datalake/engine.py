@@ -1940,6 +1940,38 @@ class UnifiedLakeEngine:
             df = df[df["AMC"].astype(str).str.contains(amc.strip(), case=False, na=False)]
         return df.reset_index(drop=True)
 
+    def amfi_monthly_aum(
+        self,
+        start: str | date | None = None,
+        end: str | date | None = None,
+        category: str | None = None,
+    ) -> pd.DataFrame:
+        """Return official AMFI Monthly Mutual Fund AUM, folios & flows (`mutual_funds/amfi_monthly_aum.parquet`)."""
+        p = self.root / "mutual_funds" / "amfi_monthly_aum.parquet"
+        if not p.exists():
+            return pd.DataFrame()
+        s_dt = _to_naive_timestamp(start) if start is not None else None
+        e_dt = _to_naive_timestamp(end) if end is not None else None
+        if s_dt is not None and e_dt is not None and s_dt > e_dt:
+            return pd.DataFrame()
+        df = read_table_safe(p)
+        if df.empty or "Date" not in df.columns:
+            return df
+        df["Date"] = pd.to_datetime(df["Date"], errors="coerce").dt.normalize()
+        df = df.dropna(subset=["Date"])
+        if s_dt is not None:
+            df = df[df["Date"] >= s_dt]
+        if e_dt is not None:
+            df = df[df["Date"] <= e_dt]
+        if category and "Category" in df.columns:
+            q = category.strip()
+            mask = df["Category"].astype(str).str.contains(q, case=False, na=False, regex=False)
+            if "SubCategory" in df.columns:
+                mask = mask | df["SubCategory"].astype(str).str.contains(q, case=False, na=False, regex=False)
+            df = df[mask]
+        sort_cols = [c for c in ("Date", "Category") if c in df.columns]
+        return df.sort_values(sort_cols).reset_index(drop=True) if sort_cols else df.reset_index(drop=True)
+
     def deals(self, query: str | int | None = None) -> pd.DataFrame:
         """Return Bulk & Block deals (filtered to `query` symbol if provided, or market-wide)."""
         p = self.root / "deals" / "bulk_block_deals.parquet"
@@ -2101,6 +2133,7 @@ class UnifiedLakeEngine:
                     "actions_bse": "actions/bse_corporate_actions.parquet",
                     "board_meetings": "actions/upcoming_board_meetings.parquet",
                     "mutual_funds": "mutual_funds/amfi_nav_*.parquet",
+                    "amfi_monthly_aum": "mutual_funds/amfi_monthly_aum.parquet",
                     "deals": "deals/bulk_block_deals.parquet",
                     "short_selling": "deals/short_selling.parquet",
                     "insider_pit": "deals/insider_trading_pit.parquet",

@@ -1846,6 +1846,39 @@ class RemoteLakeClient:
             [code_val],
         )
 
+    def amfi_monthly_aum(
+        self,
+        start: str | date | None = None,
+        end: str | date | None = None,
+        category: str | None = None,
+    ) -> pd.DataFrame:
+        """Stream official AMFI Monthly Mutual Fund AUM & flows (`mutual_funds__amfi_monthly_aum.parquet`) over HTTPS."""
+        s_dt = _to_naive_timestamp(start) if start is not None else None
+        e_dt = _to_naive_timestamp(end) if end is not None else None
+        if s_dt is not None and e_dt is not None and s_dt > e_dt:
+            return pd.DataFrame()
+        self._ensure_httpfs()
+        url = self._resolve_cdn_url(self._asset_url("mutual_funds", "amfi_monthly_aum.parquet"))
+        if not url:
+            return pd.DataFrame()
+        df = self._safe_query(f"SELECT * FROM read_parquet('{url}')")
+        if df.empty or "Date" not in df.columns:
+            return df
+        df["Date"] = pd.to_datetime(df["Date"], errors="coerce").dt.normalize()
+        df = df.dropna(subset=["Date"])
+        if s_dt is not None:
+            df = df[df["Date"] >= s_dt]
+        if e_dt is not None:
+            df = df[df["Date"] <= e_dt]
+        if category and "Category" in df.columns:
+            q = category.strip()
+            mask = df["Category"].astype(str).str.contains(q, case=False, na=False, regex=False)
+            if "SubCategory" in df.columns:
+                mask = mask | df["SubCategory"].astype(str).str.contains(q, case=False, na=False, regex=False)
+            df = df[mask]
+        sort_cols = [c for c in ("Date", "Category") if c in df.columns]
+        return df.sort_values(sort_cols).reset_index(drop=True) if sort_cols else df.reset_index(drop=True)
+
     def trading_days(
         self,
         start: str | date = "1995-11-03",

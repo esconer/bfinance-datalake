@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import calendar
 import io
+import json
 import logging
 import math
 import re
@@ -18,6 +20,8 @@ from datalake.storage import upsert_parquet_partition
 logger = logging.getLogger("datalake.funds_flows")
 
 ISIN_RE = re.compile(r"^[A-Z]{2}[A-Z0-9]{9}[0-9]$")
+AMFI_MONTHLY_INDEX_URL = "https://www.amfiindia.com/research-information/amfi-monthly"
+_ROMAN_UPPER_RE = re.compile(r"^(?:I|II|III|IV|V|VI|VII|VIII|IX|X)$")
 
 AMFI_DAILY_MIRRORS = (
     "https://portal.amfiindia.com/spages/NAVAll.txt",
@@ -258,6 +262,396 @@ class FundsAndFlowsScraper:
             df["Date"] = pd.to_datetime(df["Date"], format="mixed", dayfirst=True, errors="coerce")
             df = df.dropna(subset=["Date"])
         return df
+
+    @staticmethod
+    def _clean_amfi_label(text: str) -> str:
+        s = re.sub(r"\s+", " ", str(text or "")).strip()
+        s = re.sub(r"^(?:##|\*+)\s*", "", s)
+        s = re.sub(r"\s*(?:\*+|##)$", "", s)
+        return s.strip()
+
+    @staticmethod
+    def _to_amfi_float(val: object) -> float:
+        if val is None:
+            return np.nan
+        if isinstance(val, bool):
+            return np.nan
+        if isinstance(val, (int, float)):
+            f = float(val)
+            return f if math.isfinite(f) else np.nan
+        s = str(val).strip()
+        if not s:
+            return np.nan
+        s = re.sub(r"^(?:##|\*+|#)\s*", "", s)
+        s = re.sub(r"\s*(?:\*+|##)$", "", s)
+        s = s.replace(",", "").strip()
+        if not s or s.lower() in ("-", "--", "na", "n/a", "nil", "none", "nan"):
+            return np.nan
+        try:
+            f = float(s)
+            return f if math.isfinite(f) else np.nan
+        except ValueError:
+            return np.nan
+
+    @staticmethod
+    def _parse_amfi_monthly_index(raw_html: str) -> list[dict]:
+        """Parse AMFI Monthly Report index from Next.js RSC `self.__next_f.push` `monthlyData` array."""
+        if not raw_html:
+            return []
+
+        chunks = re.findall(r'self\.__next_f\.push\(\[1,"(.*?)"\]\)', raw_html, re.S)
+        decoded_parts: list[str] = []
+        for ch in chunks:
+            try:
+                decoded_parts.append(json.loads(f'"{ch}"'))
+            except Exception:
+                decoded_parts.append(ch)
+        haystack = "".join(decoded_parts) if decoded_parts else raw_html
+        if '"monthlyData":' not in haystack and '"monthlyData":' in raw_html:
+            haystack = raw_html
+
+        m = re.search(r'"monthlyData"\s*:\s*', haystack)
+        if not m:
+            return []
+
+        try:
+            decoder = json.JSONDecoder()
+            monthly_data, _ = decoder.raw_decode(haystack, m.end())
+        except Exception as exc:
+            logger.warning("[AMFI Monthly AUM] Failed to decode monthlyData JSON: %s", exc)
+            return []
+
+        if not isinstance(monthly_data, list):
+            return []
+
+        seen: set[str] = set()
+        entries: list[dict] = []
+        for fy_group in monthly_data:
+            if not isinstance(fy_group, dict):
+                continue
+            fy_label = str(fy_group.get("Year") or "").strip()
+            pages = fy_group.get("Pages") or []
+            if not isinstance(pages, list):
+                continue
+            for page in pages:
+                if not isinstance(page, dict):
+                    continue
+                excel_url = str(page.get("excel_url") or "").strip()
+                if not excel_url or not re.search(r"\.xlsx?(?:\?.*)?$", excel_url, re.I):
+                    continue
+                try:
+                    yr = int(str(page.get("year") or "").strip())
+                    mo = int(str(page.get("month") or "").strip())
+                except ValueError:
+                    continue
+                if not (1999 <= yr <= 2100 and 1 <= mo <= 12):
+                    continue
+                key = f"{yr:04d}-{mo:02d}"
+                if key in seen:
+                    continue
+                seen.add(key)
+                entries.append({
+                    "year": yr,
+                    "month": mo,
+                    "key": key,
+                    "title": str(page.get("Title") or key).strip(),
+                    "excel_url": excel_url,
+                    "financial_year": str(page.get("financial_year") or fy_label).strip(),
+                })
+
+        entries.sort(key=lambda e: (e["year"], e["month"]), reverse=True)
+        return entries
+
+    @staticmethod
+    def _read_amfi_workbook_rows(raw_bytes: bytes) -> list[list[object]]:
+        """Read the primary monthly summary sheet from an AMFI `.xls` (OLE2 BIFF8) or `.xlsx` (OOXML) workbook."""
+        if not raw_bytes:
+            return []
+
+        # OOXML (.xlsx) — some 2018-2019 AMFI .xls links are actually ZIP/XLSX workbooks
+        if raw_bytes[:4] == b"PK\x03\x04":
+            import openpyxl
+
+            wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), data_only=True, read_only=True)
+            try:
+                sheet_name = next(
+                    (
+                        s
+                        for s in wb.sheetnames
+                        if "mcr" in s.lower() or "monthly" in s.lower()
+                    ),
+                    next(
+                        (s for s in wb.sheetnames if s.strip().lower() not in ("nsr", "new schemes")),
+                        wb.sheetnames[0],
+                    ),
+                )
+                ws = wb[sheet_name]
+                return [list(row) for row in ws.iter_rows(values_only=True)]
+            finally:
+                wb.close()
+
+        # Legacy OLE2 BIFF8 (.xls) — standard 2020-2026 AMFI monthly reports
+        if raw_bytes[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
+            import xlrd
+
+            wb = xlrd.open_workbook(file_contents=raw_bytes)
+            sheet_name = next(
+                (
+                    s
+                    for s in wb.sheet_names()
+                    if "mcr" in s.lower() or "monthly" in s.lower()
+                ),
+                next(
+                    (s for s in wb.sheet_names() if s.strip().lower() not in ("nsr", "new schemes")),
+                    wb.sheet_names()[0],
+                ),
+            )
+            sh = wb.sheet_by_name(sheet_name)
+            return [[sh.cell_value(r, c) for c in range(sh.ncols)] for r in range(sh.nrows)]
+
+        # HTML-table-disguised-as-xls fallback
+        head = raw_bytes.lstrip()[:64].lower()
+        if head.startswith((b"<html", b"<!doctype", b"<table", b"<?xml")):
+            tables = pd.read_html(io.BytesIO(raw_bytes))
+            if tables:
+                t = max(tables, key=len)
+                return [list(t.columns)] + t.values.tolist()
+
+        raise ValueError(f"Unsupported AMFI workbook format (magic={raw_bytes[:8].hex()})")
+
+    @classmethod
+    def _parse_amfi_monthly_workbook(
+        cls,
+        raw_bytes: bytes,
+        year: int,
+        month: int,
+        source_url: str,
+    ) -> pd.DataFrame:
+        """Parse an AMFI Monthly Report workbook into normalized Crores-denominated category rows."""
+        rows = cls._read_amfi_workbook_rows(raw_bytes)
+        if not rows:
+            return pd.DataFrame()
+
+        header_idx: int | None = None
+        for idx, row in enumerate(rows[:25]):
+            joined = " ".join(str(c or "").lower() for c in row)
+            if ("scheme" in joined) and (
+                "folio" in joined or "mobilized" in joined or "aum" in joined or "assets under management" in joined
+            ):
+                header_idx = idx
+                break
+        if header_idx is None:
+            return pd.DataFrame()
+
+        header_cells = [re.sub(r"\s+", " ", str(c or "")).strip().lower() for c in rows[header_idx]]
+
+        def _find_col(predicates: tuple, default: int | None = None) -> int | None:
+            for pred in predicates:
+                for i, h in enumerate(header_cells):
+                    if pred(h):
+                        return i
+            return default
+
+        sr_col = _find_col((lambda h: h.startswith("sr"),), default=0)
+        name_col = _find_col(
+            (
+                lambda h: "scheme name" in h or "scheme category" in h,
+                lambda h: "scheme" in h and "no." not in h and "no " not in h,
+            ),
+            default=1,
+        )
+        schemes_col = _find_col((lambda h: "no. of schemes" in h or "no of schemes" in h,), default=2)
+        folios_col = _find_col((lambda h: "folio" in h,), default=3)
+        mobilized_col = _find_col((lambda h: "mobilized" in h or "mobilised" in h,), default=4)
+        repurchase_col = _find_col((lambda h: "repurchase" in h or "redemption" in h,), default=5)
+        net_inflow_col = _find_col((lambda h: "net inflow" in h or "inflow" in h,), default=6)
+        net_aum_col = _find_col(
+            (
+                lambda h: "net assets under management" in h and "average" not in h and "segregated" not in h,
+                lambda h: h.startswith("aum") or "aum as on" in h,
+            ),
+            default=7,
+        )
+        avg_aum_col = _find_col(
+            (
+                lambda h: "average net assets" in h,
+                lambda h: "aaum" in h or "average aum" in h,
+            ),
+            default=8,
+        )
+
+        report_date = pd.Timestamp(year, month, calendar.monthrange(year, month)[1])
+        scheme_type: str | None = None
+        scheme_group: str | None = None
+        parsed_rows: list[dict] = []
+
+        def _cell(row: list[object], col_idx: int | None) -> object:
+            if col_idx is None or col_idx >= len(row):
+                return None
+            return row[col_idx]
+
+        for row in rows[header_idx + 1 :]:
+            sr_raw = str(_cell(row, sr_col) or "").strip()
+            name_raw = re.sub(r"\s+", " ", str(_cell(row, name_col) or "")).strip()
+            if not name_raw:
+                continue
+
+            low_name = name_raw.lower()
+            if low_name.startswith(("**", "##", "* ", "note:", "source:", "notes:")):
+                continue
+
+            schemes = cls._to_amfi_float(_cell(row, schemes_col))
+            folios = cls._to_amfi_float(_cell(row, folios_col))
+            mobilized = cls._to_amfi_float(_cell(row, mobilized_col))
+            repurchase = cls._to_amfi_float(_cell(row, repurchase_col))
+            net_inflow = cls._to_amfi_float(_cell(row, net_inflow_col))
+            net_aum = cls._to_amfi_float(_cell(row, net_aum_col))
+            avg_aum = cls._to_amfi_float(_cell(row, avg_aum_col))
+
+            nums = (schemes, folios, mobilized, repurchase, net_inflow, net_aum, avg_aum)
+            if all(pd.isna(v) for v in nums):
+                cleaned_hdr = cls._clean_amfi_label(name_raw)
+                if re.fullmatch(r"[A-D]", sr_raw) or any(
+                    kw in low_name for kw in ("open ended schemes", "close ended schemes", "interval schemes")
+                ):
+                    if "open ended" in low_name:
+                        scheme_type = "Open Ended Schemes"
+                    elif "close ended" in low_name:
+                        scheme_type = "Close Ended Schemes"
+                    elif "interval" in low_name:
+                        scheme_type = "Interval Schemes"
+                    else:
+                        scheme_type = cleaned_hdr
+                    scheme_group = None
+                elif _ROMAN_UPPER_RE.fullmatch(sr_raw):
+                    scheme_group = cleaned_hdr
+                continue
+
+            label = cls._clean_amfi_label(name_raw)
+            low_label = label.lower()
+            if low_label.startswith("grand total"):
+                category = "Grand Total"
+                sub_category = "Grand Total"
+            elif low_label.startswith("total ") or re.match(r"^total\s+[a-z]\b", low_label):
+                category = label
+                sub_category = "Total"
+            elif re.match(r"^sub\s*-?\s*total\b", low_label):
+                parts = [p for p in (scheme_type, scheme_group, "Sub Total") if p]
+                category = " - ".join(parts) if parts else label
+                sub_category = "Sub Total"
+            elif "fund of funds" in low_label and "domestic" in low_label:
+                category = label
+                sub_category = label
+            else:
+                sub_category = label
+                parts = [p for p in (scheme_type, scheme_group, label) if p]
+                category = " - ".join(parts) if parts else label
+
+            parsed_rows.append({
+                "Date": report_date,
+                "Category": category,
+                "SubCategory": sub_category,
+                "Schemes": schemes,
+                "Folios": folios,
+                "FundsMobilized_Cr": mobilized,
+                "Repurchase_Cr": repurchase,
+                "NetInflow_Cr": net_inflow,
+                "NetAUM_Cr": net_aum,
+                "AvgAUM_Cr": avg_aum,
+                "SourceURL": source_url,
+            })
+
+        if not parsed_rows:
+            return pd.DataFrame()
+
+        df = pd.DataFrame(parsed_rows)
+        df["Date"] = pd.to_datetime(df["Date"]).dt.normalize()
+        num_cols = [
+            "Schemes",
+            "Folios",
+            "FundsMobilized_Cr",
+            "Repurchase_Cr",
+            "NetInflow_Cr",
+            "NetAUM_Cr",
+            "AvgAUM_Cr",
+        ]
+        for col in num_cols:
+            df[col] = pd.to_numeric(df[col], errors="coerce").replace([np.inf, -np.inf], np.nan)
+        return df.drop_duplicates(subset=["Date", "Category"], keep="last").reset_index(drop=True)
+
+    async def sync_amfi_monthly_aum(
+        self,
+        start_year: int = 2018,
+        max_months: int | None = None,
+        force: bool = False,
+    ) -> pd.DataFrame:
+        """Discover and ingest official AMFI Monthly AUM reports into `mutual_funds/amfi_monthly_aum.parquet`."""
+        resp = await self.http.get(AMFI_MONTHLY_INDEX_URL, headers=ARCHIVE_HEADERS, timeout=60.0)
+        resp.raise_for_status()
+
+        entries = [e for e in self._parse_amfi_monthly_index(resp.text) if e["year"] >= start_year]
+        if not entries:
+            logger.warning("[AMFI Monthly AUM] No monthly entries found from %s", AMFI_MONTHLY_INDEX_URL)
+            return pd.DataFrame()
+
+        if max_months is not None:
+            entries = entries[: max(0, int(max_months))]
+
+        done_keys = set() if force else self.state.completed_keys("amfi_monthly_aum")
+        pending = [e for e in entries if e["key"] not in done_keys]
+        if not pending:
+            logger.info("[AMFI Monthly AUM] All %d target months already synced.", len(entries))
+            return pd.DataFrame()
+
+        sem = asyncio.Semaphore(3)
+
+        async def _fetch_month(entry: dict):
+            url = entry["excel_url"]
+            async with sem:
+                try:
+                    wb_resp = await self.http.get(url, headers=ARCHIVE_HEADERS, timeout=60.0)
+                    await asyncio.sleep(0.2)
+                    if wb_resp.status_code != 200 or not wb_resp.content:
+                        return entry, pd.DataFrame(), None, f"HTTP {wb_resp.status_code}"
+                    df = self._parse_amfi_monthly_workbook(wb_resp.content, entry["year"], entry["month"], url)
+                    return entry, df, wb_resp.content, None
+                except Exception as exc:
+                    return entry, pd.DataFrame(), None, exc
+
+        results = await asyncio.gather(*[_fetch_month(e) for e in pending])
+        frames: list[pd.DataFrame] = []
+        ok_records: list[tuple[str, int, bytes | None, str]] = []
+
+        for entry, df, raw_b, err in results:
+            key = entry["key"]
+            url = entry["excel_url"]
+            if err is not None:
+                logger.warning("[AMFI Monthly AUM %s] Failed (%s): %s", key, url, err)
+                self.state.record("amfi_monthly_aum", key, "FAILED", source_url=url)
+            elif not df.empty:
+                frames.append(df)
+                ok_records.append((key, len(df), raw_b, url))
+
+        if not frames:
+            return pd.DataFrame()
+
+        combined = pd.concat(frames, ignore_index=True)
+        target = self.cfg.root_dir / "mutual_funds" / "amfi_monthly_aum.parquet"
+        upsert_parquet_partition(
+            combined,
+            target,
+            dedup_cols=["Date", "Category"],
+            sort_cols=["Date", "Category"],
+        )
+        for key, row_cnt, raw_b, s_url in ok_records:
+            self.state.record("amfi_monthly_aum", key, "OK", row_cnt, raw_b, s_url)
+        logger.info(
+            "[AMFI Monthly AUM] Synced %d month(s), %d category rows -> %s",
+            len(ok_records),
+            len(combined),
+            target,
+        )
+        return combined
 
     async def sync_participant_oi(self, start_date: date, end_date: date, force: bool = False) -> None:
         await self._sync_participant_csv(
