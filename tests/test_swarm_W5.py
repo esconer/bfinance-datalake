@@ -29,6 +29,13 @@ class AsyncAll(MagicMock):
         return child
 
 
+def _make_indices_fake() -> AsyncAll:
+    """IndicesScraper fake with sync `sync_vix_and_1d_rate_from_snapshots`."""
+    fake = AsyncAll()
+    fake.sync_vix_and_1d_rate_from_snapshots = MagicMock()
+    return fake
+
+
 def _write(root: Path, rel: str, df: pd.DataFrame) -> None:
     p = root / rel
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -119,7 +126,6 @@ def test_run_xbrl_sync_forwards_upgrade_sparse_to_sync_all_market(tmp_path):
     xbrl = AsyncAll()
     xbrl.sync_all_market.return_value = ([], [])
     doc = AsyncAll()
-    http = AsyncAll()
     with ExitStack() as stack:
         stack.enter_context(patch.object(cli, "ResilientHTTPClient", MagicMock()))
         stack.enter_context(patch.object(cli, "StateStore", MagicMock(return_value=MagicMock())))
@@ -137,18 +143,27 @@ def test_run_xbrl_sync_forwards_upgrade_sparse_to_sync_all_market(tmp_path):
 
 def _run_cli_pipeline(which: str):
     """Run backfill or daily with fully mocked scrapers; return captured fakes."""
-    fakes = {name: AsyncAll() for name in (
-        "UniverseAndActionsScraper", "IndicesScraper", "EquityEODScraper",
+    fakes: dict[str, MagicMock] = {name: AsyncAll() for name in (
+        "UniverseAndActionsScraper", "EquityEODScraper",
         "DerivativesEODScraper", "FundsAndFlowsScraper", "DealsAndDocumentsScraper",
-        "XBRLScraper", "ResilientHTTPClient", "LakeDoctor",
+        "XBRLScraper", "ResilientHTTPClient",
     )}
+    fakes["IndicesScraper"] = _make_indices_fake()
+    fakes["LakeDoctor"] = MagicMock()
+    macro_fake = AsyncAll()
+    fakes["MacroScraper"] = macro_fake
     state = MagicMock()
     state.max_ok_date.side_effect = lambda key: (
         date(2026, 10, 1) if key == "nse_participant_vol" else None
     )
     with ExitStack() as stack:
         for name, fake in fakes.items():
-            stack.enter_context(patch.object(cli, name, MagicMock(return_value=fake)))
+            if name == "MacroScraper":
+                stack.enter_context(
+                    patch("datalake.scrapers.macro.MacroScraper", MagicMock(return_value=fake))
+                )
+            else:
+                stack.enter_context(patch.object(cli, name, MagicMock(return_value=fake)))
         stack.enter_context(patch.object(cli, "StateStore", MagicMock(return_value=state)))
         stack.enter_context(patch.object(cli, "_resolve_published_eod_end",
                                          new=AsyncMock(return_value=date(2020, 1, 1))))
@@ -171,6 +186,12 @@ def test_backfill_wires_participant_volume_sync():
     assert kwargs["force"] is False
 
 
+def test_backfill_wires_amfi_monthly_aum_without_amfi_history_flag():
+    fakes, _ = _run_cli_pipeline("backfill")
+    ff = fakes["FundsAndFlowsScraper"]
+    ff.sync_amfi_monthly_aum.assert_awaited_once_with(start_year=2018, force=False)
+
+
 def test_daily_update_wires_participant_volume_sync_and_watermark():
     fakes, state = _run_cli_pipeline("daily")
     ff = fakes["FundsAndFlowsScraper"]
@@ -180,15 +201,28 @@ def test_daily_update_wires_participant_volume_sync_and_watermark():
     assert ff.sync_participant_vol.await_args.args[1] == date(2020, 1, 1)
 
 
+def test_daily_update_wires_nsdl_fpi_monthly_flows():
+    fakes, _ = _run_cli_pipeline("daily")
+    dd = fakes["DealsAndDocumentsScraper"]
+    expected_year = cli.today_ist().year
+    dd.backfill_historical_fii_dii.assert_awaited_once_with(
+        start_year=expected_year,
+        end_year=expected_year,
+    )
+
+
 def test_daily_update_prefetches_participant_volume_archive():
     client = AsyncAll()
     with ExitStack() as stack:
         for name in (
-            "UniverseAndActionsScraper", "IndicesScraper", "EquityEODScraper",
+            "UniverseAndActionsScraper", "EquityEODScraper",
             "DerivativesEODScraper", "FundsAndFlowsScraper", "DealsAndDocumentsScraper",
-            "XBRLScraper", "LakeDoctor",
+            "XBRLScraper",
         ):
             stack.enter_context(patch.object(cli, name, MagicMock(return_value=AsyncAll())))
+        stack.enter_context(patch.object(cli, "IndicesScraper", MagicMock(return_value=_make_indices_fake())))
+        stack.enter_context(patch.object(cli, "LakeDoctor", MagicMock(return_value=MagicMock())))
+        stack.enter_context(patch("datalake.scrapers.macro.MacroScraper", MagicMock(return_value=AsyncAll())))
         stack.enter_context(patch.object(cli, "StateStore", MagicMock(return_value=MagicMock(
             max_ok_date=MagicMock(return_value=None),
         ))))

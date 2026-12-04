@@ -33,3 +33,6 @@ datalake = "datalake.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/datalake"]
+
+[tool.pytest.ini_options]
+asyncio_default_fixture_loop_scope = "function"

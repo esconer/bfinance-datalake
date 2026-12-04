@@ -141,11 +141,11 @@ async def run_backfill(
             await ff.sync_amfi_daily()
             if include_amfi_history or (datasets is not None and "amfi" in datasets):
                 await ff.backfill_amfi_history(start_date=max(date(2006, 4, 1), start), end_date=end, force=force)
-                if hasattr(ff, "sync_amfi_monthly_aum"):
-                    try:
-                        await ff.sync_amfi_monthly_aum(start_year=max(2018, start.year), force=force)
-                    except Exception as exc:  # noqa: BLE001
-                        logger.warning("[AMFI Monthly AUM] Backfill skipped: %s", exc)
+            if hasattr(ff, "sync_amfi_monthly_aum"):
+                try:
+                    await ff.sync_amfi_monthly_aum(start_year=max(2018, start.year), force=force)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("[AMFI Monthly AUM] Backfill skipped: %s", exc)
 
         if _want("macro"):
             logger.info("=== Macro & FX: RBI Reference FX Rates & India Macro Rates ===")
@@ -236,6 +236,11 @@ async def run_daily_update(cfg: LakeConfig, lookback_days: int = 7, include_fo: 
         await ff.sync_participant_oi(oi_start, eod_end)
         await ff.sync_participant_vol(vol_start, eod_end)
         await dd.sync_cash_fii_dii_daily()
+        if hasattr(dd, "backfill_historical_fii_dii"):
+            try:
+                await dd.backfill_historical_fii_dii(start_year=today.year, end_year=today.year)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("[NSDL FPI Monthly Flows] Daily sync skipped: %s", exc)
         await dd.sync_bulk_and_block_deals()
         if hasattr(dd, "sync_bse_bulk_block_deals"):
             await dd.sync_bse_bulk_block_deals()
