@@ -27,8 +27,11 @@ XBRL_FIN_TAGS = {
     "ProfitBeforeTax": "PBT_Cr",
     "TaxExpense": "Tax_Cr",
     "ProfitLossForPeriod": "NetProfit_Cr",
+    "ProfitLossForPeriodFromContinuingOperations": "NetProfit_Cr",
     "BasicEarningsLossPerShareFromContinuingAndDiscontinuedOperations": "BasicEPS_Rs",
+    "BasicEarningsLossPerShareFromContinuingOperations": "BasicEPS_Rs",
     "DilutedEarningsLossPerShareFromContinuingAndDiscontinuedOperations": "DilutedEPS_Rs",
+    "DilutedEarningsLossPerShareFromContinuingOperations": "DilutedEPS_Rs",
     "InterestEarned": "InterestEarned_Cr",
     "InterestExpended": "InterestExpended_Cr",
     "OtherOperatingIncomeBanking": "OtherBankingIncome_Cr",
@@ -42,12 +45,18 @@ XBRL_FIN_TAGS = {
     "Deposits": "Deposits_Cr",
     "Advances": "Advances_Cr",
     "EquityShareCapital": "EquityCapital_Cr",
+    "PaidUpValueOfEquityShareCapital": "EquityCapital_Cr",
     "OtherEquity": "Reserves_Cr",
+    "ReservesAndSurplus": "Reserves_Cr",
+    "EquityAttributableToOwnersOfParent": "EquityAttributableToOwners_Cr",
+    "Equity": "TotalEquity_Cr",
     "BorrowingsNoncurrent": "LongTermBorrowings_Cr",
     "BorrowingsCurrent": "ShortTermBorrowings_Cr",
+    "Borrowings": "Borrowings_Cr",
     "LeaseLiabilitiesNoncurrent": "LeaseLiabilitiesNonCurrent_Cr",
     "LeaseLiabilitiesCurrent": "LeaseLiabilitiesCurrent_Cr",
     "CashAndCashEquivalents": "CashAndEquivalents_Cr",
+    "CashAndCashEquivalentsCashFlowStatement": "CashAndEquivalents_Cr",
     "BankBalanceOtherThanCashAndCashEquivalents": "OtherBankBalances_Cr",
     "Inventories": "Inventories_Cr",
     "TradeReceivablesCurrent": "TradeReceivables_Cr",
@@ -58,23 +67,52 @@ XBRL_FIN_TAGS = {
     "NoncurrentLiabilities": "NonCurrentLiabilities_Cr",
     "PropertyPlantAndEquipment": "FixedAssets_Cr",
     "CapitalWorkInProgress": "CWIP_Cr",
+    "InvestmentProperty": "InvestmentProperty_Cr",
     "Goodwill": "Goodwill_Cr",
     "OtherIntangibleAssets": "IntangibleAssets_Cr",
     "InvestmentsNoncurrent": "NonCurrentInvestments_Cr",
     "InvestmentsCurrent": "CurrentInvestments_Cr",
+    "InvestmentsAccountedForUsingEquityMethod": "EquityMethodInvestments_Cr",
     "Assets": "TotalAssets_Cr",
+    "Liabilities": "TotalLiabilities_Cr",
     "EquityAndLiabilities": "TotalLiabilitiesAndEquity_Cr",
     "CashFlowsFromUsedInOperatingActivities": "OperatingCashFlow_Cr",
+    "CashFlowsFromUsedInOperations": "OperatingCashFlow_Cr",
     "CashFlowsFromUsedInInvestingActivities": "InvestingCashFlow_Cr",
     "CashFlowsFromUsedInFinancingActivities": "FinancingCashFlow_Cr",
+    "PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities": "Capex_Cr",
+    "PurchaseOfIntangibleAssetsClassifiedAsInvestingActivities": "IntangibleCapex_Cr",
+    "IncreaseDecreaseInCashAndCashEquivalents": "NetCashFlow_Cr",
+    "IncreaseDecreaseInCashAndCashEquivalentsBeforeEffectOfExchangeRateChanges": "NetCashFlow_Cr",
+    "DividendsPaidClassifiedAsFinancingActivities": "DividendsPaid_Cr",
+    "InterestPaidClassifiedAsFinancingActivities": "InterestPaid_Cr",
+}
+
+XBRL_FALLBACK_TAGS = {
+    "ProfitLossForPeriodFromContinuingOperations",
+    "BasicEarningsLossPerShareFromContinuingOperations",
+    "DilutedEarningsLossPerShareFromContinuingOperations",
+    "PaidUpValueOfEquityShareCapital",
+    "ReservesAndSurplus",
+    "CashAndCashEquivalentsCashFlowStatement",
+    "CashFlowsFromUsedInOperations",
+    "IncreaseDecreaseInCashAndCashEquivalentsBeforeEffectOfExchangeRateChanges",
 }
 
 UNSCALED_TAGS = {
     "BasicEarningsLossPerShareFromContinuingAndDiscontinuedOperations",
+    "BasicEarningsLossPerShareFromContinuingOperations",
     "DilutedEarningsLossPerShareFromContinuingAndDiscontinuedOperations",
+    "DilutedEarningsLossPerShareFromContinuingOperations",
     "PercentageOfGrossNPA",
     "PercentageOfNetNPA",
     "CapitalAdequacyRatio",
+}
+
+SCREENER_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
 }
 
 
@@ -455,6 +493,8 @@ class XBRLScraper:
                         ptype, pstart, pend = _parse_bse_period_header(h_str, is_ann)
                         if not pend or (pd.isna(m.get("Sales_Cr", float("nan"))) and pd.isna(m.get("NetProfit_Cr", float("nan")))):
                             continue
+                        if "BasicEPS_Rs" in m:
+                            m["EPS_Rs"] = m["BasicEPS_Rs"]
                         rows.append({
                             "Symbol": sym,
                             "NatureOfReport": "Consolidated",
@@ -462,6 +502,7 @@ class XBRLScraper:
                             "PeriodStart": pstart,
                             "PeriodEnd": pend,
                             "FilingDate": pend,
+                            "Source": "BSE_API",
                             "SourceURL": rep_url,
                             **m,
                         })
@@ -496,10 +537,12 @@ class XBRLScraper:
                                     "PeriodStart": pstart,
                                     "PeriodEnd": pend or qtr,
                                     "FilingDate": pend or qtr,
+                                    "Source": "BSE_API",
                                     "SourceURL": q_url,
                                     "Sales_Cr": sales,
                                     "NetProfit_Cr": pat,
                                     "BasicEPS_Rs": eps,
+                                    "EPS_Rs": eps,
                                 })
             except Exception as exc:
                 logger.debug("[BSE Financials Fallback %s] %s", sym, exc)
@@ -780,11 +823,13 @@ class XBRLScraper:
             "PeriodStart": _iso_dt(from_dt),
             "PeriodEnd": _iso_dt(to_dt) or str(to_dt).strip(),
             "FilingDate": str(f_dt).strip() if f_dt else None,
+            "Source": "NSE_JSON",
             "SourceURL": source_url,
             "Sales_Cr": round(inc_lakhs / 100.0, 4) if inc_lakhs is not None else None,
             "PBT_Cr": round(pbt_lakhs / 100.0, 4) if pbt_lakhs is not None else None,
             "NetProfit_Cr": round(pat_lakhs / 100.0, 4) if pat_lakhs is not None else None,
             "BasicEPS_Rs": eps,
+            "EPS_Rs": eps,
         }
 
     @staticmethod
@@ -871,8 +916,11 @@ class XBRLScraper:
                 end_dt = cinfo["end"]
                 start_dt = cinfo["start"]
 
+                is_fallback = tag in XBRL_FALLBACK_TAGS
                 if start_dt is None:
-                    instant_bs_by_end.setdefault(end_dt, {})[col_name] = scaled
+                    bs_bucket = instant_bs_by_end.setdefault(end_dt, {})
+                    if not is_fallback or col_name not in bs_bucket:
+                        bs_bucket[col_name] = scaled
                 else:
                     rec = duration_records.setdefault(
                         (start_dt, end_dt),
@@ -883,10 +931,12 @@ class XBRLScraper:
                             "PeriodStart": start_dt,
                             "PeriodEnd": end_dt,
                             "FilingDate": f_dt,
+                            "Source": "NSE_XBRL",
                             "SourceURL": source_url,
                         },
                     )
-                    rec[col_name] = scaled
+                    if not is_fallback or col_name not in rec:
+                        rec[col_name] = scaled
 
         out_list: list[dict] = []
         for (_, end_dt), rec in duration_records.items():
@@ -894,19 +944,353 @@ class XBRLScraper:
                 rec.update(instant_bs_by_end[end_dt])
             if "Sales_Cr" not in rec and "InterestEarned_Cr" in rec:
                 rec["Sales_Cr"] = rec["InterestEarned_Cr"]
+            if "BasicEPS_Rs" in rec and "EPS_Rs" not in rec:
+                rec["EPS_Rs"] = rec["BasicEPS_Rs"]
+            if (
+                "Reserves_Cr" not in rec
+                and "EquityAttributableToOwners_Cr" in rec
+                and "EquityCapital_Cr" in rec
+            ):
+                rec["Reserves_Cr"] = round(
+                    rec["EquityAttributableToOwners_Cr"] - rec["EquityCapital_Cr"], 4
+                )
             if "CashAndEquivalents_Cr" in rec or "OtherBankBalances_Cr" in rec:
-                rec["TotalCashAndBank_Cr"] = round(
+                cash_total = round(
                     rec.get("CashAndEquivalents_Cr", 0.0) + rec.get("OtherBankBalances_Cr", 0.0), 4
                 )
+                rec["TotalCashAndBank_Cr"] = cash_total
+                rec["Cash_Cr"] = cash_total
             if "LongTermBorrowings_Cr" in rec or "ShortTermBorrowings_Cr" in rec:
-                rec["TotalBorrowings_Cr"] = round(
+                borr_total = round(
                     rec.get("LongTermBorrowings_Cr", 0.0) + rec.get("ShortTermBorrowings_Cr", 0.0), 4
                 )
+                rec["TotalBorrowings_Cr"] = borr_total
+                rec["Borrowings_Cr"] = borr_total
+            elif "Borrowings_Cr" in rec:
+                rec["TotalBorrowings_Cr"] = rec["Borrowings_Cr"]
+            if "OperatingCashFlow_Cr" in rec:
+                rec["CFO_Cr"] = rec["OperatingCashFlow_Cr"]
+            if "InvestingCashFlow_Cr" in rec:
+                rec["CFI_Cr"] = rec["InvestingCashFlow_Cr"]
+            if "FinancingCashFlow_Cr" in rec:
+                rec["CFF_Cr"] = rec["FinancingCashFlow_Cr"]
+            if "NetCashFlow_Cr" not in rec and any(k in rec for k in ("CFO_Cr", "CFI_Cr", "CFF_Cr")):
+                rec["NetCashFlow_Cr"] = round(
+                    rec.get("CFO_Cr", 0.0) + rec.get("CFI_Cr", 0.0) + rec.get("CFF_Cr", 0.0), 4
+                )
+            if "CFO_Cr" in rec and "Capex_Cr" in rec:
+                rec["FCF_Cr"] = round(rec["CFO_Cr"] - abs(rec["Capex_Cr"]), 4)
             out_list.append(rec)
 
         return out_list
 
-    async def sync_symbol_shareholding_nse(self, symbol: str) -> None:
+    @staticmethod
+    def _parse_screener_period_header(hdr: str, is_annual: bool) -> tuple[str | None, str | None, str | None]:
+        """Parse Screener.in column headers like 'Mar 2026' or 'Sep 2026' into (PeriodType, PeriodStart, PeriodEnd)."""
+        h = str(hdr or "").strip()
+        if not h or h.upper() == "TTM":
+            return None, None, None
+        try:
+            dt = pd.to_datetime("01 " + h, format="%d %b %Y", errors="coerce")
+            if pd.isna(dt):
+                return None, None, None
+            end_dt = (dt + pd.offsets.MonthEnd(1)).date()
+            if is_annual:
+                start_dt = (end_dt.replace(year=end_dt.year - 1) + pd.Timedelta(days=1))
+                return "Annual", start_dt.isoformat(), end_dt.isoformat()
+            start_dt = (dt - pd.DateOffset(months=2)).date().replace(day=1)
+            return "Quarterly", start_dt.isoformat(), end_dt.isoformat()
+        except Exception:
+            return None, None, None
+
+    @classmethod
+    def parse_screener_financials_html(
+        cls,
+        html_text: str,
+        symbol: str,
+        nature_of_report: str = "Consolidated",
+        source_url: str = "",
+    ) -> list[dict]:
+        """
+        Parse Screener.in HTML tables (#quarters, #profit-loss, #balance-sheet, #cash-flow)
+        into normalized rows matching `fundamentals/xbrl_financials.parquet` schema.
+        """
+        if not html_text or not html_text.strip():
+            return []
+        doc = etree.HTML(html_text)
+        if doc is None:
+            return []
+        sym = symbol.strip().upper()
+
+        def _clean_label(raw: str) -> str:
+            first_line = str(raw or "").replace("\xa0", " ").splitlines()[0].strip()
+            return first_line.rstrip("+").strip().lower()
+
+        def _extract_section(sec_id: str) -> tuple[list[str], dict[str, list[float]]]:
+            sec = doc.xpath(f"//section[@id='{sec_id}']")
+            if not sec:
+                return [], {}
+            headers = ["".join(th.itertext()).strip() for th in sec[0].xpath(".//thead//th")]
+            if len(headers) < 2:
+                return [], {}
+            col_headers = headers[1:]
+            rows_map: dict[str, list[float]] = {}
+            for tr in sec[0].xpath(".//tbody/tr"):
+                tds = ["".join(td.itertext()).strip() for td in tr.xpath("./td")]
+                if len(tds) < 2:
+                    continue
+                lbl = _clean_label(tds[0])
+                if not lbl or lbl in ("raw pdf", "pdf"):
+                    continue
+                vals = [_safe_float(v.replace("%", "")) for v in tds[1 : len(col_headers) + 1]]
+                rows_map[lbl] = vals
+            return col_headers, rows_map
+
+        pl_row_map = {
+            "sales": "Sales_Cr",
+            "revenue": "Sales_Cr",
+            "expenses": "Expenses_Cr",
+            "operating profit": "OperatingProfit_Cr",
+            "financing profit": "OperatingProfit_Cr",
+            "other income": "OtherIncome_Cr",
+            "interest": "Interest_Cr",
+            "depreciation": "Depreciation_Cr",
+            "profit before tax": "PBT_Cr",
+            "net profit": "NetProfit_Cr",
+            "eps in rs": "BasicEPS_Rs",
+        }
+        bs_row_map = {
+            "equity capital": "EquityCapital_Cr",
+            "reserves": "Reserves_Cr",
+            "borrowings": "Borrowings_Cr",
+            "other liabilities": "OtherLiabilities_Cr",
+            "total liabilities": "TotalLiabilitiesAndEquity_Cr",
+            "fixed assets": "FixedAssets_Cr",
+            "cwip": "CWIP_Cr",
+            "investments": "NonCurrentInvestments_Cr",
+            "other assets": "OtherAssets_Cr",
+            "total assets": "TotalAssets_Cr",
+            "deposits": "Deposits_Cr",
+        }
+        cf_row_map = {
+            "cash from operating activity": "CFO_Cr",
+            "cash from investing activity": "CFI_Cr",
+            "cash from financing activity": "CFF_Cr",
+            "net cash flow": "NetCashFlow_Cr",
+            "free cash flow": "FCF_Cr",
+        }
+
+        annual_by_end: dict[str, dict] = {}
+        quarterly_by_end: dict[str, dict] = {}
+
+        def _ensure_rec(bucket: dict[str, dict], ptype: str, pstart: str | None, pend: str) -> dict:
+            return bucket.setdefault(
+                pend,
+                {
+                    "Symbol": sym,
+                    "NatureOfReport": nature_of_report,
+                    "PeriodType": ptype,
+                    "PeriodStart": pstart,
+                    "PeriodEnd": pend,
+                    "FilingDate": pend,
+                    "Source": "SCREENER_HTML",
+                    "SourceURL": source_url,
+                },
+            )
+
+        # 1. Quarterly P&L
+        q_hdrs, q_rows = _extract_section("quarters")
+        for idx, h in enumerate(q_hdrs):
+            ptype, pstart, pend = cls._parse_screener_period_header(h, is_annual=False)
+            if not ptype or not pend:
+                continue
+            rec = _ensure_rec(quarterly_by_end, ptype, pstart, pend)
+            for lbl, col in pl_row_map.items():
+                vals = q_rows.get(lbl)
+                if vals and idx < len(vals) and math.isfinite(vals[idx]):
+                    rec[col] = vals[idx]
+            if "BasicEPS_Rs" in rec:
+                rec["EPS_Rs"] = rec["BasicEPS_Rs"]
+
+        # 2. Annual P&L
+        pl_hdrs, pl_rows = _extract_section("profit-loss")
+        for idx, h in enumerate(pl_hdrs):
+            ptype, pstart, pend = cls._parse_screener_period_header(h, is_annual=True)
+            if not ptype or not pend:
+                continue
+            rec = _ensure_rec(annual_by_end, ptype, pstart, pend)
+            for lbl, col in pl_row_map.items():
+                vals = pl_rows.get(lbl)
+                if vals and idx < len(vals) and math.isfinite(vals[idx]):
+                    rec[col] = vals[idx]
+            if "BasicEPS_Rs" in rec:
+                rec["EPS_Rs"] = rec["BasicEPS_Rs"]
+
+        # 3. Balance Sheet (merge into matching Annual period, else matching Quarterly period)
+        bs_hdrs, bs_rows = _extract_section("balance-sheet")
+        for idx, h in enumerate(bs_hdrs):
+            _, pstart_a, pend = cls._parse_screener_period_header(h, is_annual=True)
+            if not pend:
+                continue
+            if pend in annual_by_end:
+                rec = annual_by_end[pend]
+            elif pend in quarterly_by_end:
+                rec = quarterly_by_end[pend]
+            else:
+                rec = _ensure_rec(annual_by_end, "Annual", pstart_a, pend)
+            for lbl, col in bs_row_map.items():
+                vals = bs_rows.get(lbl)
+                if vals and idx < len(vals) and math.isfinite(vals[idx]):
+                    rec[col] = vals[idx]
+            if "Borrowings_Cr" in rec:
+                rec["TotalBorrowings_Cr"] = rec["Borrowings_Cr"]
+
+        # 4. Cash Flow (merge into Annual periods)
+        cf_hdrs, cf_rows = _extract_section("cash-flow")
+        for idx, h in enumerate(cf_hdrs):
+            ptype, pstart, pend = cls._parse_screener_period_header(h, is_annual=True)
+            if not ptype or not pend:
+                continue
+            rec = _ensure_rec(annual_by_end, ptype, pstart, pend)
+            for lbl, col in cf_row_map.items():
+                vals = cf_rows.get(lbl)
+                if vals and idx < len(vals) and math.isfinite(vals[idx]):
+                    rec[col] = vals[idx]
+            if "CFO_Cr" in rec:
+                rec["OperatingCashFlow_Cr"] = rec["CFO_Cr"]
+            if "CFI_Cr" in rec:
+                rec["InvestingCashFlow_Cr"] = rec["CFI_Cr"]
+            if "CFF_Cr" in rec:
+                rec["FinancingCashFlow_Cr"] = rec["CFF_Cr"]
+            if "CFO_Cr" in rec and "FCF_Cr" in rec and "Capex_Cr" not in rec:
+                rec["Capex_Cr"] = round(rec["CFO_Cr"] - rec["FCF_Cr"], 4)
+
+        out: list[dict] = []
+        for bucket in (annual_by_end, quarterly_by_end):
+            for rec in bucket.values():
+                has_data = any(
+                    k in rec
+                    for k in ("Sales_Cr", "NetProfit_Cr", "TotalAssets_Cr", "Reserves_Cr", "CFO_Cr")
+                )
+                if has_data:
+                    out.append(rec)
+        return out
+
+    async def sync_symbol_financials_comprehensive(
+        self,
+        symbol: str,
+        scrip_code: str | None = None,
+    ) -> dict:
+        """
+        Comprehensive financial sync combining:
+        (a) NSE Integrated Filing + legacy XBRL (P&L + BS + CF),
+        (b) BSE GetReportNewFor_Result/w (when scrip_code provided), and
+        (c) Screener.in consolidated/standalone HTML P&L + BS + CF fallback
+            whenever XBRL has < 4 annual Balance Sheet or Cash Flow periods.
+        """
+        sym = symbol.strip().upper()
+        target = self.cfg.root_dir / "fundamentals" / "xbrl_financials.parquet"
+        sources_used: list[str] = []
+
+        # (a) NSE Integrated Filing + legacy XBRL
+        try:
+            await self.sync_symbol_financials_nse(sym)
+            sources_used.append("NSE_XBRL")
+        except Exception as exc:
+            logger.debug("[Comprehensive Financials NSE %s] %s", sym, exc)
+
+        # (b) BSE GetReportNewFor_Result/w when scrip_code provided
+        bse_rows = 0
+        if scrip_code:
+            try:
+                bse_rows = await self.sync_symbol_financials_bse(str(scrip_code), sym)
+                if bse_rows > 0:
+                    sources_used.append("BSE_API")
+            except Exception as exc:
+                logger.debug("[Comprehensive Financials BSE %s] %s", sym, exc)
+
+        def _count_annual_bs_cf(df_all: pd.DataFrame) -> tuple[int, int]:
+            if df_all.empty or "Symbol" not in df_all.columns:
+                return 0, 0
+            sub = df_all[
+                (df_all["Symbol"].astype(str).str.strip().str.upper() == sym)
+                & (df_all["PeriodType"].astype(str) == "Annual")
+            ]
+            if sub.empty:
+                return 0, 0
+            bs_cols = [c for c in ("Reserves_Cr", "TotalAssets_Cr") if c in sub.columns]
+            cf_cols = [c for c in ("CFO_Cr", "OperatingCashFlow_Cr") if c in sub.columns]
+            bs_mask = sub[bs_cols].notna().any(axis=1) if bs_cols else pd.Series(False, index=sub.index)
+            cf_mask = sub[cf_cols].notna().any(axis=1) if cf_cols else pd.Series(False, index=sub.index)
+            return int(sub.loc[bs_mask, "PeriodEnd"].nunique()), int(sub.loc[cf_mask, "PeriodEnd"].nunique())
+
+        existing_df = read_table_safe(target) if target.exists() else pd.DataFrame()
+        ann_bs, ann_cf = _count_annual_bs_cf(existing_df)
+
+        # (c) Screener.in consolidated -> standalone fallback if < 4 annual BS or CF periods
+        screener_rows: list[dict] = []
+        if ann_bs < 4 or ann_cf < 4:
+            for nature, url in (
+                ("Consolidated", f"https://www.screener.in/company/{sym}/consolidated/"),
+                ("Standalone", f"https://www.screener.in/company/{sym}/"),
+            ):
+                try:
+                    resp = await self.http.get(url, headers=SCREENER_HEADERS, timeout=20.0)
+                    if resp.status_code == 200 and resp.text:
+                        parsed = self.parse_screener_financials_html(
+                            resp.text, symbol=sym, nature_of_report=nature, source_url=url
+                        )
+                        if parsed:
+                            screener_rows = parsed
+                            sources_used.append(f"SCREENER_HTML:{nature}")
+                            break
+                except Exception as exc:
+                    logger.debug("[Comprehensive Financials Screener %s %s] %s", sym, nature, exc)
+
+        if screener_rows:
+            scr_df = pd.DataFrame(screener_rows)
+            key_cols = ["Symbol", "NatureOfReport", "PeriodType", "PeriodEnd"]
+            if not existing_df.empty and all(c in existing_df.columns for c in key_cols):
+                # Merge without clobbering existing non-null XBRL columns:
+                # combine_first gives priority to existing_df values while filling NaN gaps from scr_df.
+                all_cols = list(dict.fromkeys(list(existing_df.columns) + list(scr_df.columns)))
+                ex_idx = existing_df.reindex(columns=all_cols).set_index(key_cols)
+                ex_idx = ex_idx[~ex_idx.index.duplicated(keep="last")]
+                sc_idx = scr_df.reindex(columns=all_cols).set_index(key_cols)
+                sc_idx = sc_idx[~sc_idx.index.duplicated(keep="last")]
+                merged = ex_idx.combine_first(sc_idx).reset_index()
+            else:
+                merged = scr_df
+            # Guarantee zero +/-Inf corruption across numeric columns
+            num_cols = merged.select_dtypes(include=["number"]).columns
+            if len(num_cols) > 0:
+                merged[num_cols] = merged[num_cols].replace([float("inf"), float("-inf")], float("nan"))
+            upsert_parquet_partition(
+                merged,
+                target,
+                dedup_cols=key_cols,
+                sort_cols=["Symbol", "PeriodEnd", "PeriodType", "FilingDate"],
+            )
+            self.state.record("xbrl_financials_symbol", sym, "OK", len(merged))
+
+        final_df = read_table_safe(target) if target.exists() else pd.DataFrame()
+        final_bs, final_cf = _count_annual_bs_cf(final_df)
+        sym_rows = (
+            int((final_df["Symbol"].astype(str).str.strip().str.upper() == sym).sum())
+            if not final_df.empty and "Symbol" in final_df.columns
+            else 0
+        )
+        return {
+            "symbol": sym,
+            "total_rows": sym_rows,
+            "annual_bs_periods": final_bs,
+            "annual_cf_periods": final_cf,
+            "bse_rows": bse_rows,
+            "screener_rows": len(screener_rows),
+            "sources": sources_used,
+        }
+
+    async def sync_symbol_shareholding_nse(self, symbol: str, force: bool = False) -> None:
         sym = symbol.strip().upper()
         url = f"https://www.nseindia.com/api/corporate-share-holdings-master?index=equities&symbol={sym}"
         try:
@@ -959,7 +1343,7 @@ class XBRLScraper:
             local_nh: list[dict] = []
             if _is_valid_xbrl_url(xbrl_url):
                 key = f"{sym}:{qtr_date}"
-                if not self.state.is_completed("nse_shareholding_xbrl", key):
+                if force or not self.state.is_completed("nse_shareholding_xbrl", key):
                     if xbrl_fetched < 12:
                         xbrl_fetched += 1
                         async with sem:
@@ -1159,18 +1543,26 @@ class XBRLScraper:
                 dim = typed_elems[0].get("dimension", "").split(":")[-1].strip() if typed_elems else "TypedHolder"
                 ctx_to_member[cid] = (f"{dim}:{typed[0].strip()}", True)
 
-        tags = {
-            "NumberOfShares": "Shares",
-            "ShareholdingAsAPercentageOfTotalNumberOfShares": "PctOfTotal",
-            "NumberOfSharesPledgedOrOtherwiseEncumbered": "PledgedShares",
-            "SharesPledgedOrOtherwiseEncumberedAsAPercentageOfTotalNumberOfShares": "PledgedPct",
-            "NameOfTheShareHolders": "HolderName",
-            "NameOfTheShareholder": "HolderName",
-            "PermanentAccountNumberOfShareholder": "PAN",
-        }
+        # Ordered by priority: primary tags first, fallback/newer taxonomy tags next.
+        tags = [
+            ("NumberOfShares", "Shares", False),
+            ("ShareholdingAsAPercentageOfTotalNumberOfShares", "PctOfTotal", False),
+            ("PercentageOfTotalNumberOfShares", "PctOfTotal", True),
+            ("NumberOfSharesPledgedOrOtherwiseEncumbered", "PledgedShares", False),
+            ("NumberOfSharesEncumbered", "PledgedShares", False),
+            ("NumberOfSharesEncumberedUnderPledged", "PledgedShares", True),
+            ("SharesPledgedOrOtherwiseEncumbered", "PledgedShares", True),
+            ("SharesPledgedOrOtherwiseEncumberedAsAPercentageOfTotalNumberOfShares", "PledgedPct", False),
+            ("PercentageOfSharesPledgedOrOtherwiseEncumbered", "PledgedPct", False),
+            ("EncumberedSharesHeldAsPercentageOfTotalNumberOfShares", "PledgedPct", False),
+            ("EncumberedShareUnderPledgedAsPercentageOfTotalNumberOfShares", "PledgedPct", True),
+            ("NameOfTheShareHolders", "HolderName", False),
+            ("NameOfTheShareholder", "HolderName", False),
+            ("PermanentAccountNumberOfShareholder", "PAN", False),
+        ]
 
         by_member: dict[str, dict] = {}
-        for tag, key in tags.items():
+        for tag, key, is_fallback in tags:
             xpath = (
                 f"//*[local-name()='{tag}'] | "
                 f"//*[local-name()='nonFraction' or local-name()='nonNumeric'][contains(@name, ':{tag}')]"
@@ -1182,6 +1574,8 @@ class XBRLScraper:
                     continue
                 m_key, is_typed = ctx_to_member[cref]
                 entry = by_member.setdefault(m_key, {"_is_typed": is_typed, "CategoryMember": m_key.split(":")[0]})
+                if is_fallback and key in entry:
+                    continue
                 if key in ("HolderName", "PAN"):
                     entry[key] = val_txt
                 else:
@@ -1193,6 +1587,21 @@ class XBRLScraper:
                             entry[key] = fval
                     except ValueError:
                         pass
+
+        # Detect whether NSE XBRL stores percentages as [0, 1] decimal ratios (unitRef="pure")
+        # rather than [0, 100] percentages (e.g. 0.443 -> 44.3%, 0.1225 -> 12.25%).
+        summary_pcts = [
+            v["PctOfTotal"]
+            for v in by_member.values()
+            if not v.get("_is_typed") and "PctOfTotal" in v and v["PctOfTotal"] is not None
+        ]
+        is_fractional_pct = bool(summary_pcts) and max(summary_pcts) <= 1.005 and max(summary_pcts) > 0.0
+        if is_fractional_pct:
+            for v in by_member.values():
+                if "PctOfTotal" in v and v["PctOfTotal"] is not None:
+                    v["PctOfTotal"] = round(v["PctOfTotal"] * 100.0, 4)
+                if "PledgedPct" in v and v["PledgedPct"] is not None:
+                    v["PledgedPct"] = round(v["PledgedPct"] * 100.0, 4)
 
         def _get_pct(*member_names: str) -> float | None:
             for m in member_names:
@@ -1206,6 +1615,34 @@ class XBRLScraper:
             or by_member.get("PromoterMember")
             or {}
         )
+        promo_shares = promo.get("Shares")
+        pledged_shares = promo.get("PledgedShares")
+        pledged_pct = promo.get("PledgedPct")
+
+        # Cross-check or derive PromoterPledgedPct from PromoterPledgedShares / PromoterShares
+        if pledged_shares is not None and promo_shares and promo_shares > 0:
+            ratio = pledged_shares / promo_shares
+            if pledged_pct is None:
+                pledged_pct = round(ratio * 100.0, 4)
+            elif pledged_shares > 0 and pledged_pct <= 1.0 and abs(pledged_pct - ratio) < 0.005:
+                pledged_pct = round(pledged_pct * 100.0, 4)
+
+        # When promoter holding is present (or XML explicitly declares no encumbrances) and
+        # no encumbered share tags appear, promoter pledge is 0.0 rather than NaN.
+        if pledged_shares is None:
+            encumb_flags = [
+                "".join(e.itertext()).strip().lower()
+                for e in root.xpath(
+                    "//*[local-name()='WhetherAnySharesHeldByPromotersAreEncumberedUnderPledged' or "
+                    "local-name()='WhetherAnySharesHeldByPromotersAreEncumberedUnderPledgedForPromoterAndPromoterGroup']"
+                )
+            ]
+            has_promo_data = promo.get("Shares") is not None or promo.get("PctOfTotal") is not None
+            if has_promo_data or ("false" in encumb_flags and "true" not in encumb_flags):
+                pledged_shares = 0.0
+                if pledged_pct is None:
+                    pledged_pct = 0.0
+
         fpi_pct = (
             _get_pct(
                 "ForeignPortfolioInvestorsCategoryIMember",
@@ -1226,8 +1663,8 @@ class XBRLScraper:
 
         summary = {
             "PromoterPct": promo.get("PctOfTotal"),
-            "PromoterPledgedShares": promo.get("PledgedShares"),
-            "PromoterPledgedPct": promo.get("PledgedPct"),
+            "PromoterPledgedShares": pledged_shares,
+            "PromoterPledgedPct": pledged_pct,
             "PublicPct": _get_pct("PublicShareholdingMember"),
             "TotalShares": tot_sh if tot_sh > 0 else None,
             "MutualFundsPct": _get_pct("MutualFundsOrUTIMember", "MutualFundsMember"),

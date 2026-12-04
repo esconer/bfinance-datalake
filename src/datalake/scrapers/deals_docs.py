@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import logging
+import re
 from datetime import date, timedelta
 
 import numpy as np
@@ -75,6 +76,241 @@ def _normalize_deals_frame(df: pd.DataFrame, deal_type: str, exchange: str = "NS
         if c in out.columns
     ]
     return out[keep].reset_index(drop=True)
+
+
+
+
+BSE_BULK_BLOCK_ENDPOINTS: tuple[tuple[str, str, str], ...] = (
+    # (deal_type, bse_json_api_url, bse_html_table_url)
+    (
+        "BULK",
+        "https://api.bseindia.com/BseIndiaAPI/api/BulkBlockDeal/w",
+        "https://beta.bseindia.com/markets/equity/EQReports/bulk_deals.aspx",
+    ),
+    (
+        "BLOCK",
+        "https://api.bseindia.com/BseIndiaAPI/api/BlockDeal/w",
+        "https://beta.bseindia.com/markets/equity/EQReports/block_deals.aspx",
+    ),
+)
+
+NSDL_FPI_MONTHLY_URL = "https://www.fpi.nsdl.co.in/web/Reports/Monthly.aspx"
+NSDL_FPI_YEARWISE_URL = "https://www.fpi.nsdl.co.in/web/Reports/Yearwise.aspx?RptType=6"
+
+_NSDL_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (compatible; Google-Agent; "
+        "+https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+}
+
+_MONTH_MAP = {
+    "january": 1, "february": 2, "march": 3, "april": 4,
+    "may": 5, "june": 6, "july": 7, "august": 8,
+    "september": 9, "october": 10, "november": 11, "december": 12,
+}
+
+
+def _normalize_bse_deals_frame(df: pd.DataFrame, deal_type: str) -> pd.DataFrame:
+    """
+    Normalize BSE Bulk/Block Deals (from BSE JSON API or beta.bseindia.com HTML table)
+    into the exact `deals/bulk_block_deals.parquet` schema with `Exchange="BSE"`.
+    """
+    if df is None or df.empty:
+        return pd.DataFrame()
+
+    out = df.copy()
+    out.columns = [re.sub(r"\s+", " ", str(c)).strip() for c in out.columns]
+
+    rename_map: dict[str, str] = {}
+    for col in out.columns:
+        low = col.lower().replace("*", "").strip()
+        if low in ("deal date", "date", "dt_tm", "tdate", "trade date"):
+            rename_map[col] = "Date"
+        elif low in ("security code", "scrip code", "scrip_cd", "scripcode"):
+            rename_map[col] = "_ScripCode"
+        elif low in ("security name", "scrip name", "scripname", "symbol", "company name"):
+            rename_map[col] = "Security Name"
+        elif low in ("client name", "client_name", "clientname"):
+            rename_map[col] = "Client Name"
+        elif low in ("deal type", "buy/sell", "buy_sell", "buysell", "transaction type"):
+            rename_map[col] = "Buy/Sell"
+        elif low in ("quantity", "qty", "quantity traded", "no_of_shrs"):
+            rename_map[col] = "Quantity Traded"
+        elif low in ("price", "trade price", "trade price / wght. avg. price", "weighted average price", "watp"):
+            rename_map[col] = "Trade Price / Wght. Avg. Price"
+    out = out.rename(columns=rename_map)
+    out = out.loc[:, ~out.columns.duplicated()].copy()
+
+    if "Date" not in out.columns:
+        return pd.DataFrame()
+
+    if "Security Name" in out.columns:
+        out["Symbol"] = out["Security Name"].fillna("").astype(str).str.strip().str.upper()
+    elif "_ScripCode" in out.columns:
+        out["Symbol"] = out["_ScripCode"].fillna("").astype(str).str.strip()
+        out["Security Name"] = out["Symbol"]
+    else:
+        return pd.DataFrame()
+
+    if "_ScripCode" in out.columns:
+        codes = out["_ScripCode"].fillna("").astype(str).str.replace(r"\.0$", "", regex=True).str.strip()
+        out["Remarks"] = np.where(codes != "", "BSE:" + codes, "")
+        out["Symbol"] = np.where(out["Symbol"] == "", codes, out["Symbol"])
+    elif "Remarks" not in out.columns:
+        out["Remarks"] = ""
+
+    if "Buy/Sell" in out.columns:
+        bs = out["Buy/Sell"].fillna("").astype(str).str.strip().str.upper()
+        out["Buy/Sell"] = bs.replace({"B": "BUY", "P": "BUY", "S": "SELL"})
+
+    return _normalize_deals_frame(out, deal_type=deal_type, exchange="BSE")
+
+
+def _parse_nsdl_fpi_daily_html(html: str) -> pd.DataFrame:
+    """Parse NSDL `Monthly.aspx` daily FPI Equity flows into `cash_fii_dii_flows.parquet` schema."""
+    if not html or "<table" not in html.lower():
+        return pd.DataFrame()
+    try:
+        tables = pd.read_html(io.StringIO(html))
+    except Exception:
+        return pd.DataFrame()
+
+    for tbl in tables:
+        if tbl.empty or tbl.shape[1] < 6:
+            continue
+        flat_cols = [
+            str(c[-1] if isinstance(c, tuple) else c).strip()
+            for c in tbl.columns
+        ]
+        joined = " | ".join(flat_cols).lower()
+        if "reporting date" not in joined or "gross purchases" not in joined:
+            continue
+
+        df = tbl.copy()
+        df.columns = flat_cols
+        date_col = next((c for c in df.columns if "reporting date" in c.lower()), None)
+        seg_col = next((c for c in df.columns if "equity" in c.lower() and "debt" in c.lower()), None)
+        route_col = next((c for c in df.columns if "route" in c.lower()), None)
+        buy_col = next((c for c in df.columns if "gross purchases" in c.lower()), None)
+        sell_col = next((c for c in df.columns if "gross sales" in c.lower()), None)
+        net_col = next((c for c in df.columns if "net investment" in c.lower() and "usd" not in c.lower()), None)
+        if not all((date_col, seg_col, buy_col, sell_col)):
+            continue
+
+        df[date_col] = df[date_col].ffill()
+        df[seg_col] = df[seg_col].ffill()
+        mask_eq = df[seg_col].astype(str).str.strip().str.lower() == "equity"
+        if route_col is not None:
+            routes = df[route_col].astype(str).str.strip().str.lower()
+            if (mask_eq & routes.str.contains("sub-total|subtotal")).any():
+                mask_eq = mask_eq & routes.str.contains("sub-total|subtotal")
+            else:
+                mask_eq = mask_eq & routes.str.contains("stock exchange")
+        sub = df[mask_eq].copy()
+        if sub.empty:
+            continue
+
+        parsed_dt = pd.to_datetime(sub[date_col].astype(str).str.strip(), format="%d-%b-%Y", errors="coerce")
+        if parsed_dt.isna().all():
+            parsed_dt = pd.to_datetime(sub[date_col].astype(str).str.strip(), format="mixed", dayfirst=True, errors="coerce")
+        sub["Date"] = parsed_dt
+        sub = sub.dropna(subset=["Date"])
+        if sub.empty:
+            continue
+
+        buy = pd.to_numeric(sub[buy_col].astype(str).str.replace(",", "").str.strip(), errors="coerce").replace([np.inf, -np.inf], np.nan)
+        sell = pd.to_numeric(sub[sell_col].astype(str).str.replace(",", "").str.strip(), errors="coerce").replace([np.inf, -np.inf], np.nan)
+        if net_col is not None:
+            net = pd.to_numeric(sub[net_col].astype(str).str.replace(",", "").str.strip(), errors="coerce").replace([np.inf, -np.inf], np.nan)
+        else:
+            net = buy - sell
+
+        out = pd.DataFrame({
+            "category": "FII/FPI",
+            "date": sub["Date"].dt.strftime("%d-%b-%Y"),
+            "buyValue": buy,
+            "sellValue": sell,
+            "netValue": net,
+            "Date": sub["Date"],
+            "Source": "NSDL_FPI_DAILY",
+        })
+        out = out.dropna(subset=["Date", "buyValue", "sellValue"])
+        if not out.empty:
+            return out.drop_duplicates(subset=["Date", "category"], keep="last").sort_values("Date").reset_index(drop=True)
+    return pd.DataFrame()
+
+
+def _parse_nsdl_fpi_yearly_html(html: str, year: int) -> pd.DataFrame:
+    """Parse NSDL `Yearwise.aspx?RptType=6` monthly FPI Net Investment (Rs. Crore) table."""
+    if not html or "<table" not in html.lower():
+        return pd.DataFrame()
+    try:
+        tables = pd.read_html(io.StringIO(html))
+    except Exception:
+        return pd.DataFrame()
+
+    for tbl in tables:
+        if tbl.empty or tbl.shape[1] < 4:
+            continue
+        flat_cols = [
+            " ".join(str(x).strip() for x in c if "unnamed" not in str(x).lower()).strip()
+            if isinstance(c, tuple)
+            else str(c).strip()
+            for c in tbl.columns
+        ]
+        joined = " | ".join(flat_cols).lower()
+        if "equity" not in joined or "calendar year" not in joined:
+            continue
+
+        df = tbl.copy()
+        df.columns = flat_cols
+        month_col = df.columns[0]
+        eq_col = next((c for c in df.columns if "inr" in c.lower() and "equity" in c.lower()), None)
+        if eq_col is None:
+            eq_col = next((c for c in df.columns if "equity" in c.lower() and "usd" not in c.lower()), None)
+        tot_col = next((c for c in df.columns if "inr" in c.lower() and "total" in c.lower()), None)
+        if tot_col is None:
+            tot_col = next((c for c in df.columns if "total" in c.lower() and "usd" not in c.lower()), None)
+        debt_cols = [c for c in df.columns if "debt" in c.lower() and "usd" not in c.lower()]
+        if eq_col is None:
+            continue
+
+        rows: list[dict] = []
+        for _, r in df.iterrows():
+            m_name = str(r[month_col]).strip().lower()
+            if m_name not in _MONTH_MAP:
+                continue
+            m_num = _MONTH_MAP[m_name]
+            eq_v = pd.to_numeric(str(r[eq_col]).replace(",", "").strip(), errors="coerce")
+            if not np.isfinite(eq_v):
+                continue
+            debt_vals = [
+                pd.to_numeric(str(r[dc]).replace(",", "").strip(), errors="coerce")
+                for dc in debt_cols
+            ]
+            debt_finite = [float(v) for v in debt_vals if np.isfinite(v)]
+            debt_v = float(sum(debt_finite)) if debt_finite else np.nan
+            tot_v = (
+                pd.to_numeric(str(r[tot_col]).replace(",", "").strip(), errors="coerce")
+                if tot_col is not None
+                else np.nan
+            )
+            if not np.isfinite(tot_v):
+                tot_v = float(eq_v) + (debt_v if np.isfinite(debt_v) else 0.0)
+            rows.append({
+                "Date": pd.Timestamp(year=year, month=m_num, day=1),
+                "Year": int(year),
+                "Month": m_num,
+                "Equity_Net_Cr": float(eq_v),
+                "Debt_Net_Cr": debt_v,
+                "Total_Net_Cr": float(tot_v),
+                "Source": "NSDL_FPI_YEARWISE",
+            })
+        if rows:
+            return pd.DataFrame(rows).drop_duplicates(subset=["Date"], keep="last").sort_values("Date").reset_index(drop=True)
+    return pd.DataFrame()
 
 
 class DealsAndDocumentsScraper:
@@ -441,3 +677,192 @@ class DealsAndDocumentsScraper:
                 sort_cols=["Symbol", "ScripCode", "Year"],
             )
             self.state.record("annual_reports_bse", f"batch_{len(scrip_codes)}", "OK", len(rows))
+
+    async def sync_bse_bulk_block_deals(
+        self, start_date: date | None = None, end_date: date | None = None
+    ) -> pd.DataFrame:
+        """
+        Sync BSE Bulk & Block Deals into `deals/bulk_block_deals.parquet` with `Exchange="BSE"`.
+        Probes BSE JSON API first, then falls back cleanly to live `beta.bseindia.com` HTML tables.
+        """
+        frames: list[pd.DataFrame] = []
+        used_urls: list[str] = []
+
+        for deal_type, json_url, html_url in BSE_BULK_BLOCK_ENDPOINTS:
+            raw_df = pd.DataFrame()
+            used_url = html_url
+
+            # 1. Try BSE JSON API (if active)
+            params: dict[str, str] = {"flag": "B" if deal_type == "BULK" else "L"}
+            if start_date is not None:
+                params["fdate"] = start_date.strftime("%Y%m%d")
+            if end_date is not None:
+                params["tdate"] = end_date.strftime("%Y%m%d")
+            try:
+                j_resp = await self.http.get(
+                    json_url, headers=BSE_API_HEADERS, params=params, prime_bse=True, timeout=20.0
+                )
+                if j_resp.status_code == 200 and j_resp.text.lstrip().startswith(("{", "[")):
+                    payload = j_resp.json()
+                    records = payload.get("Table", []) if isinstance(payload, dict) else payload
+                    if isinstance(records, list) and records:
+                        raw_df = pd.DataFrame(records)
+                        used_url = json_url
+            except Exception as exc:
+                logger.debug("[BSE %s JSON API] Skipped: %s", deal_type, exc)
+
+            # 2. Fallback to live beta.bseindia.com HTML table
+            if raw_df.empty:
+                try:
+                    h_resp = await self.http.get(
+                        html_url, headers=BSE_API_HEADERS, prime_bse=True, timeout=25.0
+                    )
+                    if h_resp.status_code == 200 and "<table" in h_resp.text.lower():
+                        tables = pd.read_html(io.StringIO(h_resp.text))
+                        for tbl in tables:
+                            cols_low = " ".join(str(c).lower() for c in tbl.columns)
+                            if "deal date" in cols_low and "client name" in cols_low and len(tbl) > 0:
+                                raw_df = tbl
+                                used_url = html_url
+                                break
+                except Exception as exc:
+                    logger.warning("[BSE %s HTML Table] Failed: %s", deal_type, exc)
+
+            if raw_df.empty:
+                continue
+            norm = _normalize_bse_deals_frame(raw_df, deal_type=deal_type)
+            if norm.empty:
+                continue
+            if start_date is not None:
+                norm = norm[norm["Date"] >= pd.Timestamp(start_date)].copy()
+            if end_date is not None:
+                norm = norm[norm["Date"] <= pd.Timestamp(end_date)].copy()
+            if not norm.empty:
+                frames.append(norm)
+                used_urls.append(used_url)
+
+        if not frames:
+            return pd.DataFrame()
+
+        combined = pd.concat(frames, ignore_index=True)
+        target = self.cfg.root_dir / "deals" / "bulk_block_deals.parquet"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        upsert_parquet_partition(
+            combined,
+            target,
+            dedup_cols=["Date", "Exchange", "DealType", "Symbol", "Client Name", "Buy/Sell", "Quantity Traded"],
+            sort_cols=["Symbol", "Date"],
+        )
+        key = f"{start_date.isoformat() if start_date else 'latest'}_{end_date.isoformat() if end_date else today_ist().isoformat()}"
+        self.state.record("bse_bulk_block_deals", key, "OK", len(combined), source_url=used_urls[0])
+        logger.info("[BSE Bulk/Block Deals] Saved %d deals", len(combined))
+        return combined
+
+    async def backfill_historical_fii_dii(
+        self, start_year: int = 2015, end_year: int | None = None, force: bool = False
+    ) -> pd.DataFrame:
+        """
+        Backfill FPI/FII cash flows from NSDL public reports:
+          1. Current-month daily FPI Equity cash flows (`Monthly.aspx`) -> `flows/cash_fii_dii_flows.parquet`
+          2. Calendar-year monthly FPI net flows (`Yearwise.aspx?RptType=6`) -> `flows/fpi_monthly_flows.parquet`
+        Gracefully handles ASP.NET postback / network blocks without raising.
+        """
+        cur_year = end_year or today_ist().year
+
+        # 1. Daily current-month FPI cash equity flows
+        try:
+            m_resp = await self.http.get(NSDL_FPI_MONTHLY_URL, headers=_NSDL_HEADERS, timeout=25.0)
+            if m_resp.status_code == 200:
+                daily_df = _parse_nsdl_fpi_daily_html(m_resp.text)
+                if not daily_df.empty:
+                    daily_target = self.cfg.root_dir / "flows" / "cash_fii_dii_flows.parquet"
+                    daily_target.parent.mkdir(parents=True, exist_ok=True)
+                    upsert_parquet_partition(
+                        daily_df, daily_target, dedup_cols=["Date", "category"], sort_cols=["Date", "category"]
+                    )
+                    self.state.record(
+                        "nsdl_fpi_daily",
+                        daily_df["Date"].max().date().isoformat(),
+                        "OK",
+                        len(daily_df),
+                        source_url=NSDL_FPI_MONTHLY_URL,
+                    )
+        except Exception as exc:
+            logger.warning("[NSDL FPI Daily] Skipped: %s", exc)
+
+        # 2. Calendar-year monthly FPI net flows (current year GET + historical ASP.NET POST if supported)
+        monthly_frames: list[pd.DataFrame] = []
+        base_html = ""
+        try:
+            y_resp = await self.http.get(NSDL_FPI_YEARWISE_URL, headers=_NSDL_HEADERS, timeout=25.0)
+            if y_resp.status_code == 200:
+                base_html = y_resp.text
+                cur_df = _parse_nsdl_fpi_yearly_html(base_html, year=cur_year)
+                if not cur_df.empty:
+                    monthly_frames.append(cur_df)
+                    self.state.record("nsdl_fpi_yearly", str(cur_year), "OK", len(cur_df), source_url=NSDL_FPI_YEARWISE_URL)
+        except Exception as exc:
+            logger.warning("[NSDL FPI Yearwise GET] Failed: %s", exc)
+            return pd.DataFrame()
+
+        # Attempt historical year postbacks when httpx client is available
+        httpx_client = getattr(self.http, "client", None)
+        if base_html and httpx_client is not None and start_year < cur_year:
+            inputs = dict(re.findall(r'<input[^>]*name="([^"]+)"[^>]*value="([^"]*)"', base_html))
+            viewstate = inputs.get("__VIEWSTATE", "")
+            viewstate_gen = inputs.get("__VIEWSTATEGENERATOR", "")
+            event_val = inputs.get("__EVENTVALIDATION", "")
+            if viewstate:
+                for yr in range(start_year, cur_year):
+                    if not force and self.state.is_completed("nsdl_fpi_yearly", str(yr)):
+                        continue
+                    try:
+                        post_data = {
+                            "__EVENTTARGET": "ddl",
+                            "__EVENTARGUMENT": "",
+                            "__VIEWSTATE": viewstate,
+                            "__VIEWSTATEGENERATOR": viewstate_gen,
+                            "__EVENTVALIDATION": event_val,
+                            "ddl": str(yr),
+                        }
+                        p_resp = await httpx_client.post(
+                            NSDL_FPI_YEARWISE_URL,
+                            data=post_data,
+                            headers={**_NSDL_HEADERS, "Referer": NSDL_FPI_YEARWISE_URL},
+                            timeout=25.0,
+                        )
+                        if p_resp.status_code == 200:
+                            yr_df = _parse_nsdl_fpi_yearly_html(p_resp.text, year=yr)
+                            if not yr_df.empty:
+                                monthly_frames.append(yr_df)
+                                self.state.record(
+                                    "nsdl_fpi_yearly", str(yr), "OK", len(yr_df), source_url=NSDL_FPI_YEARWISE_URL
+                                )
+                            # Refresh tokens from response for next postback
+                            next_inputs = dict(re.findall(r'<input[^>]*name="([^"]+)"[^>]*value="([^"]*)"', p_resp.text))
+                            if next_inputs.get("__VIEWSTATE"):
+                                viewstate = next_inputs["__VIEWSTATE"]
+                                viewstate_gen = next_inputs.get("__VIEWSTATEGENERATOR", viewstate_gen)
+                                event_val = next_inputs.get("__EVENTVALIDATION", event_val)
+                    except Exception as exc:
+                        logger.warning("[NSDL FPI Yearwise %d] Postback skipped: %s", yr, exc)
+
+        if not monthly_frames:
+            return pd.DataFrame()
+
+        combined = (
+            pd.concat(monthly_frames, ignore_index=True)
+            .drop_duplicates(subset=["Date"], keep="last")
+            .sort_values("Date")
+            .reset_index(drop=True)
+        )
+        target = self.cfg.root_dir / "flows" / "fpi_monthly_flows.parquet"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        upsert_parquet_partition(combined, target, dedup_cols=["Date"], sort_cols=["Date"])
+        logger.info(
+            "[NSDL FPI Monthly] Saved %d monthly rows (%s to %s)",
+            len(combined),
+            combined["Date"].min().date(),
+            combined["Date"].max().date(),
+        )
+        return combined

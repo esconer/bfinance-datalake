@@ -14,6 +14,7 @@ import urllib.request
 import zlib
 import pandas as pd
 
+from datalake.corporate_actions_seed import get_seed_actions
 from datalake.engine import (
     UnifiedLakeEngine,
     _canonicalize_fo_instrument_type,
@@ -801,6 +802,19 @@ class RemoteLakeClient:
                             pack_actions.append([ex_dt.strftime("%Y-%m-%d"), 0.0, sm])
                     except Exception:
                         pass
+            seed_df = get_seed_actions(canon_key, exchange=exch.upper())
+            if seed_df.empty and canon_key != sym:
+                seed_df = get_seed_actions(sym, exchange=exch.upper())
+            if not seed_df.empty:
+                existing_dts = pd.DatetimeIndex(
+                    [
+                        _to_naive_timestamp(a[0])
+                        for a in pack_actions
+                        if len(a) >= 3 and pd.notna(a[2]) and float(a[2]) not in (0.0, 1.0)
+                    ]
+                )
+                for ex_dt, sm in self._extract_missing_nse_splits(seed_df, existing_dts, tolerance_days=5):
+                    pack_actions.append([ex_dt.strftime("%Y-%m-%d"), 0.0, sm])
             df = self._apply_pack_actions(df, pack_actions, auto_adjust=auto_adjust)
         else:
             if exch == "bse" and not df.empty and "Adj Close" in df.columns:
@@ -823,6 +837,22 @@ class RemoteLakeClient:
                                 df = self._apply_missing_splits_to_precomputed_df(df, missing)
                     except Exception:
                         pass
+            if not df.empty and "Adj Close" in df.columns:
+                seed_df = get_seed_actions(canon_key, exchange=exch.upper())
+                if seed_df.empty and canon_key != sym:
+                    seed_df = get_seed_actions(sym, exchange=exch.upper())
+                if not seed_df.empty:
+                    existing_dts = pd.DatetimeIndex([])
+                    if "Stock Splits" in df.columns and "Date" in df.columns:
+                        sp_col = pd.to_numeric(df["Stock Splits"], errors="coerce").fillna(0.0)
+                        mask_sp = (sp_col > 0.0) & (sp_col != 1.0)
+                        if mask_sp.any():
+                            existing_dts = pd.DatetimeIndex(
+                                pd.to_datetime(df.loc[mask_sp, "Date"], errors="coerce").dropna().dt.normalize()
+                            )
+                    missing_seed = self._extract_missing_nse_splits(seed_df, existing_dts, tolerance_days=5)
+                    if missing_seed:
+                        df = self._apply_missing_splits_to_precomputed_df(df, missing_seed)
             if auto_adjust and "Adj Close" in df.columns and "Close" in df.columns:
                 ratio = (df["Adj Close"] / df["Close"].replace(0, float("nan"))).fillna(1.0)
                 for c in ("Open", "High", "Low", "Close", "Last", "PrevClose"):
@@ -1027,6 +1057,19 @@ class RemoteLakeClient:
                             actions_list.append([ex_dt.strftime("%Y-%m-%d"), 0.0, sm])
                     except Exception:
                         pass
+            seed_df = get_seed_actions(target_key, exchange=exch)
+            if seed_df.empty and target_key != sym:
+                seed_df = get_seed_actions(sym, exchange=exch)
+            if not seed_df.empty:
+                existing_dts = pd.DatetimeIndex(
+                    [
+                        _to_naive_timestamp(a[0])
+                        for a in actions_list
+                        if len(a) >= 3 and float(a[2]) not in (0.0, 1.0)
+                    ]
+                )
+                for ex_dt, sm in self._extract_missing_nse_splits(seed_df, existing_dts, tolerance_days=5):
+                    actions_list.append([ex_dt.strftime("%Y-%m-%d"), 0.0, sm])
             df = self._apply_pack_actions(df, actions_list, auto_adjust=True)
 
         if columns and not df.empty:
@@ -1536,6 +1579,47 @@ class RemoteLakeClient:
             f"SELECT * FROM read_parquet('{url}') WHERE UPPER(CompanyName) LIKE ? ORDER BY FilingTimestamp DESC",
             [f"%{self._clean_sym(q)}%"],
         )
+
+    def _read_remote_macro(
+        self,
+        filename: str,
+        start: str | date | None = None,
+        end: str | date | None = None,
+    ) -> pd.DataFrame:
+        s_dt = _to_naive_timestamp(start) if start is not None else None
+        e_dt = _to_naive_timestamp(end) if end is not None else None
+        if s_dt is not None and e_dt is not None and s_dt > e_dt:
+            return pd.DataFrame()
+        self._ensure_httpfs()
+        url = self._resolve_cdn_url(self._asset_url("macro", filename))
+        if not url:
+            return pd.DataFrame()
+        df = self._safe_query(f"SELECT * FROM read_parquet('{url}')")
+        if df.empty or "Date" not in df.columns:
+            return df
+        df["Date"] = pd.to_datetime(df["Date"], errors="coerce").dt.normalize()
+        df = df.dropna(subset=["Date"])
+        if s_dt is not None:
+            df = df[df["Date"] >= s_dt]
+        if e_dt is not None:
+            df = df[df["Date"] <= e_dt]
+        return df.sort_values("Date").reset_index(drop=True)
+
+    def fx_rates(
+        self,
+        start: str | date | None = None,
+        end: str | date | None = None,
+    ) -> pd.DataFrame:
+        """Stream RBI/reference INR exchange rates (`macro__fx_rates_inr.parquet`) over HTTPS."""
+        return self._read_remote_macro("fx_rates_inr.parquet", start=start, end=end)
+
+    def macro_rates(
+        self,
+        start: str | date | None = None,
+        end: str | date | None = None,
+    ) -> pd.DataFrame:
+        """Stream Indian macro interest rates (`macro__india_macro_rates.parquet`) over HTTPS."""
+        return self._read_remote_macro("india_macro_rates.parquet", start=start, end=end)
 
     def fii_dii_flows(
         self,

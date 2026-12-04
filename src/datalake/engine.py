@@ -1062,7 +1062,7 @@ class UnifiedLakeEngine:
         """
         Compute daily Indian institutional risk factor returns from the 30Y Indices table:
         - `MKT`: NIFTY 500 (or NIFTY 50) TRI daily return
-        - `RF`: Daily risk-free return (from NIFTY 1D RATE INDEX, fallback 6.6% p.a.)
+        - `RF`: Daily risk-free return (from NIFTY 1D RATE INDEX, then `macro_rates()` IndiaShortRate_Pct/RBIRepo_Pct, fallback 6.6% p.a.)
         - `MKT_RF`: Excess market return (MKT - RF)
         - `SMB`: Size factor (0.5 * (Midcap 150 + Smallcap 250) - Nifty 50)
         - Sector excess returns (`BANK`, `IT`, `PHARMA`, `AUTO`, `FMCG`, `METAL`, `ENERGY`, `REALTY`)
@@ -1092,10 +1092,35 @@ class UnifiedLakeEngine:
             return pd.DataFrame()
 
         out["MKT"] = rets[mkt_col]
-        if "NIFTY 1D RATE INDEX" in rets.columns:
-            out["RF"] = rets["NIFTY 1D RATE INDEX"].fillna((1.0 + 0.066) ** (1.0 / 252.0) - 1.0)
-        else:
-            out["RF"] = (1.0 + 0.066) ** (1.0 / 252.0) - 1.0
+        flat_rf = (1.0 + 0.066) ** (1.0 / 252.0) - 1.0
+        rf_series = (
+            rets["NIFTY 1D RATE INDEX"].copy()
+            if "NIFTY 1D RATE INDEX" in rets.columns
+            else pd.Series(float("nan"), index=rets.index, dtype=float)
+        )
+        if rf_series.isna().any():
+            macro_df = self.macro_rates(start=None, end=end)
+            if not macro_df.empty and "Date" in macro_df.columns:
+                rate_s: pd.Series | None = None
+                if "IndiaShortRate_Pct" in macro_df.columns and "RBIRepo_Pct" in macro_df.columns:
+                    rate_s = pd.to_numeric(macro_df["IndiaShortRate_Pct"], errors="coerce").combine_first(
+                        pd.to_numeric(macro_df["RBIRepo_Pct"], errors="coerce")
+                    )
+                elif "IndiaShortRate_Pct" in macro_df.columns:
+                    rate_s = pd.to_numeric(macro_df["IndiaShortRate_Pct"], errors="coerce")
+                elif "RBIRepo_Pct" in macro_df.columns:
+                    rate_s = pd.to_numeric(macro_df["RBIRepo_Pct"], errors="coerce")
+                if rate_s is not None:
+                    m_ser = pd.Series(
+                        rate_s.to_numpy(dtype=float),
+                        index=pd.to_datetime(macro_df["Date"], errors="coerce").dt.normalize(),
+                    ).dropna()
+                    if not m_ser.empty:
+                        m_ser = m_ser[~m_ser.index.duplicated(keep="last")].sort_index()
+                        aligned_ann_pct = m_ser.reindex(rets.index, method="ffill")
+                        daily_macro_rf = (1.0 + aligned_ann_pct / 100.0) ** (1.0 / 252.0) - 1.0
+                        rf_series = rf_series.fillna(daily_macro_rf)
+        out["RF"] = rf_series.fillna(flat_rf)
         out["MKT_RF"] = out["MKT"] - out["RF"]
 
         if "NIFTY 50" in rets.columns and "NIFTY MIDCAP 150" in rets.columns:
@@ -1593,6 +1618,38 @@ class UnifiedLakeEngine:
         p = self.root / "universe" / "nse_symbol_changes.parquet"
         return read_table_safe(p) if p.exists() else pd.DataFrame()
 
+    def _read_macro_table(
+        self,
+        filename: str,
+        start: str | date | None = None,
+        end: str | date | None = None,
+    ) -> pd.DataFrame:
+        p = self.root / "macro" / filename
+        if not p.exists():
+            return pd.DataFrame()
+        s_dt = _to_naive_timestamp(start) if start is not None else None
+        e_dt = _to_naive_timestamp(end) if end is not None else None
+        if s_dt is not None and e_dt is not None and s_dt > e_dt:
+            return pd.DataFrame()
+        df = read_table_safe(p)
+        if df.empty or "Date" not in df.columns:
+            return df
+        df["Date"] = pd.to_datetime(df["Date"], errors="coerce").dt.normalize()
+        df = df.dropna(subset=["Date"])
+        if s_dt is not None:
+            df = df[df["Date"] >= s_dt]
+        if e_dt is not None:
+            df = df[df["Date"] <= e_dt]
+        return df.sort_values("Date").reset_index(drop=True)
+
+    def fx_rates(self, start: str | date | None = None, end: str | date | None = None) -> pd.DataFrame:
+        """Return RBI/reference INR exchange rates (`macro/fx_rates_inr.parquet`)."""
+        return self._read_macro_table("fx_rates_inr.parquet", start=start, end=end)
+
+    def macro_rates(self, start: str | date | None = None, end: str | date | None = None) -> pd.DataFrame:
+        """Return Indian macro interest rates (`macro/india_macro_rates.parquet`: Repo, Short Rate, G-Sec)."""
+        return self._read_macro_table("india_macro_rates.parquet", start=start, end=end)
+
     def fii_dii_flows(self, start: str | date | None = None, end: str | date | None = None) -> pd.DataFrame:
         """Return daily Cash Market FII/FPI and DII net inflows/outflows (in Rs Crores)."""
         p = self.root / "flows" / "cash_fii_dii_flows.parquet"
@@ -2052,6 +2109,8 @@ class UnifiedLakeEngine:
                     "fii_dii": "flows/cash_fii_dii_flows.parquet",
                     "annual_reports": "documents/annual_reports.parquet",
                     "concalls": "documents/concalls_and_filings.parquet",
+                    "fx_rates": "macro/fx_rates_inr.parquet",
+                    "macro_rates": "macro/india_macro_rates.parquet",
                 }
                 for view_name, glob_pat in views.items():
                     matches = list(self.root.glob(glob_pat))

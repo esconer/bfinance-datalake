@@ -685,7 +685,7 @@ class LakeDoctor:
         stale_days: int = 30,
     ) -> dict[str, Any]:
         """
-        Standalone completeness, freshness, and schema-drift audit across all 17 datalake categories.
+        Standalone completeness, freshness, and schema-drift audit across all 18 datalake categories.
         Returns per-category metrics (`files`, `earliest_date`, `latest_date`, `missing_years`,
         `schema_variants`, `row_count`, `status`, `issues`) plus a top-level summary and `p0_issues`.
         """
@@ -715,6 +715,7 @@ class LakeDoctor:
             ("shareholding", "shareholding/*.parquet", False, None, ("QuarterEnd", "Date"), max(stale_days, 180)),
             ("corporate_actions", "actions/*.parquet", False, 2000, ("ExDate", "MeetingDate", "Date"), stale_days),
             ("universe_masters", "universe/*.parquet", False, None, ("Date", "ChangeDate", "SnapshotDate"), None),
+            ("macro", "macro/*.parquet", False, None, ("Date",), max(stale_days, 45)),
         ]
 
         datasets: dict[str, dict[str, Any]] = {}

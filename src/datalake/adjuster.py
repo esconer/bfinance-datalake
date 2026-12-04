@@ -4,6 +4,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from datalake.corporate_actions_seed import get_seed_actions
 from datalake.storage import read_table_safe
 from datalake.symbols import SymbolRenameResolver
 
@@ -152,6 +153,21 @@ class OHLCVAdjuster:
             )
             primary = self._merge_missing_splits(
                 primary, nse_act, include_non_adjusting=include_non_adjusting
+            )
+
+        seed_df = get_seed_actions(symbol_or_scrip, exchange=exch)
+        if seed_df.empty and exch == "NSE":
+            for alias in self.resolver.all_aliases(str(symbol_or_scrip).strip().upper()):
+                seed_df = get_seed_actions(alias, exchange=exch)
+                if not seed_df.empty:
+                    break
+        elif seed_df.empty and exch == "BSE" and fallback_nse_symbol:
+            seed_df = get_seed_actions(fallback_nse_symbol, exchange="BSE")
+        if not seed_df.empty:
+            if not include_non_adjusting:
+                seed_df = seed_df[["ExDate", "ActionType", "DividendPerShareRs", "ShareMultiplier"]]
+            primary = self._merge_missing_splits(
+                primary, seed_df, include_non_adjusting=include_non_adjusting, tolerance_days=5
             )
 
         return primary

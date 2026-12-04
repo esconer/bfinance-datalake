@@ -68,6 +68,7 @@ BACKFILL_DATASETS: frozenset[str] = frozenset({
     "insider_pit",
     "actions",
     "xbrl",
+    "macro",
 })
 
 
@@ -136,6 +137,31 @@ async def run_backfill(
             await ff.sync_amfi_daily()
             if include_amfi_history or (datasets is not None and "amfi" in datasets):
                 await ff.backfill_amfi_history(start_date=max(date(2006, 4, 1), start), end_date=end, force=force)
+
+        if _want("macro"):
+            logger.info("=== Macro & FX: RBI Reference FX Rates & India Macro Rates ===")
+            try:
+                from datalake.scrapers.macro import MacroScraper
+            except ImportError as exc:
+                logger.warning("MacroScraper unavailable (%s); skipping macro backfill.", exc)
+            else:
+                import inspect
+
+                macro = MacroScraper(http, state, cfg)
+
+                async def _call_macro_method(meth) -> None:
+                    sig = inspect.signature(meth)
+                    cand_kwargs = {"start_date": start, "end_date": end, "force": force}
+                    accepted = {k: v for k, v in cand_kwargs.items() if k in sig.parameters}
+                    await meth(**accepted)
+
+                if hasattr(macro, "sync_all"):
+                    await _call_macro_method(macro.sync_all)
+                else:
+                    if hasattr(macro, "sync_fx_rates"):
+                        await _call_macro_method(macro.sync_fx_rates)
+                    if hasattr(macro, "sync_macro_rates"):
+                        await _call_macro_method(macro.sync_macro_rates)
 
     LakeDoctor(cfg).run_full_check_and_repair()
 
@@ -245,6 +271,31 @@ async def run_xbrl_sync(
             await dd.sync_annual_reports_bse(bse_scrips, symbols=symbols)
 
 
+async def run_financials(cfg: LakeConfig, symbol: str, comprehensive: bool = False):
+    """Pull complete P&L + Balance Sheet + Cash Flow for `symbol` via XBRLScraper."""
+    from datalake.engine import UnifiedLakeEngine
+    from datalake.scrapers.xbrl import XBRLScraper as _XBRLScraper
+
+    cfg.ensure_dirs()
+    state = StateStore(cfg.state_db_path)
+    sym = symbol.strip().upper()
+    async with ResilientHTTPClient() as http:
+        xbrl = _XBRLScraper(http, state, cfg)
+        if comprehensive and hasattr(xbrl, "sync_symbol_comprehensive"):
+            await xbrl.sync_symbol_comprehensive(sym)
+        else:
+            await xbrl.sync_symbol_financials_nse(sym)
+            if comprehensive:
+                scrip = xbrl._resolve_bse_scrip_for_symbol(sym)
+                if scrip:
+                    await xbrl.sync_symbol_financials_bse(scrip, sym)
+    eng = UnifiedLakeEngine(cfg.root_dir)
+    try:
+        return eng.financials(sym)
+    finally:
+        eng.close()
+
+
 async def run_pre2016_nse(cfg: LakeConfig, symbols: list[str], start_year: int, end_year: int) -> None:
     cfg.ensure_dirs()
     state = StateStore(cfg.state_db_path)
@@ -320,7 +371,7 @@ def main(argv: list[str] | None = None) -> None:
     p_bf.add_argument(
         "--datasets",
         default=None,
-        help="Optional comma-separated dataset filter (equities,fo,indices,amfi,participant_oi,participant_vol,deals,insider_pit,actions,xbrl)",
+        help="Optional comma-separated dataset filter (equities,fo,indices,amfi,participant_oi,participant_vol,deals,insider_pit,actions,xbrl,macro)",
     )
 
     # 2. daily
@@ -336,6 +387,16 @@ def main(argv: list[str] | None = None) -> None:
     p_xb.add_argument("--limit", type=int, default=None, help="Optional cap when running --all-market")
     p_xb.add_argument("--force", action="store_true", help="Force re-sync even if symbols already completed in state.db")
     p_xb.add_argument("--upgrade-sparse", action="store_true", help="Re-sync symbols that only have sparse BSE P&L rows (no Balance Sheet)")
+
+    # 3b. financials
+    p_fin = sub.add_parser("financials", help="Pull complete P&L, Balance Sheet & Cash Flow for a symbol via XBRL")
+    p_fin.add_argument("symbol", help="NSE symbol (e.g. RELIANCE, TCS, INFY)")
+    p_fin.add_argument(
+        "--comprehensive",
+        action="store_true",
+        help="Pull comprehensive P&L + Balance Sheet + Cash Flow across NSE & BSE filings",
+    )
+    p_fin.add_argument("--json", action="store_true", dest="as_json", help="Emit synced financial rows as JSON")
 
     # 4. pre2016-nse
     p_p16 = sub.add_parser("pre2016-nse", help="Backfill 1995-2015 NSE Equity + Delivery via historicalOR endpoint")
@@ -430,6 +491,22 @@ def main(argv: list[str] | None = None) -> None:
             run_xbrl_sync(cfg, syms, scrips, args.all_market, args.limit, force=args.force, upgrade_sparse=args.upgrade_sparse)
         )
         print_status(cfg)
+    elif args.cmd == "financials":
+        fin_df = asyncio.run(run_financials(cfg, args.symbol, comprehensive=args.comprehensive))
+        if args.as_json:
+            print(fin_df.to_json(orient="records", date_format="iso"))
+        elif fin_df.empty:
+            print(f"No XBRL financial statements found for {args.symbol.strip().upper()}.")
+        else:
+            preview_cols = [
+                c for c in (
+                    "Symbol", "PeriodEnd", "PeriodType", "NatureOfReport",
+                    "Sales_Cr", "NetProfit_Cr", "BasicEPS_Rs",
+                    "EquityCapital_Cr", "Reserves_Cr", "TotalAssets_Cr", "OperatingCashFlow_Cr",
+                )
+                if c in fin_df.columns
+            ]
+            print(fin_df[preview_cols].to_string(index=False) if preview_cols else fin_df.to_string(index=False))
     elif args.cmd == "pre2016-nse":
         syms = [s.strip() for s in args.symbols.split(",") if s.strip()]
         asyncio.run(run_pre2016_nse(cfg, syms, args.start_year, args.end_year))

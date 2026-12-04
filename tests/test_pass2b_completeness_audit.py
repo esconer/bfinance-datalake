@@ -40,7 +40,7 @@ PARTICIPANT_NUM_COLS = [
     "Total Short Contracts",
 ]
 
-ALL_17_CATEGORIES = {
+ALL_18_CATEGORIES = {
     "equities_nse",
     "equities_bse",
     "fo_nse",
@@ -58,6 +58,7 @@ ALL_17_CATEGORIES = {
     "shareholding",
     "corporate_actions",
     "universe_masters",
+    "macro",
 }
 
 
@@ -162,6 +163,10 @@ def _seed_healthy_lake_for_year(root: Path, yr: int, recent_dt: date) -> None:
         pd.DataFrame({"SYMBOL": [f"SME{i}" for i in range(60)]}),
         root / "universe" / "nse_sme_master.parquet",
     )
+    write_parquet_atomic(
+        pd.DataFrame({"Date": [dt_ts], "USDINR": [84.5], "EURINR": [91.2], "GBPINR": [108.1], "JPYINR": [0.56]}),
+        root / "macro" / "fx_rates_inr.parquet",
+    )
 
 
 # =============================================================================
@@ -244,16 +249,16 @@ class TestParticipantSchemaHealing:
 
 
 class TestCompletenessAudit:
-    def test_empty_lake_reports_all_17_categories_missing(self, tmp_path: Path) -> None:
+    def test_empty_lake_reports_all_18_categories_missing(self, tmp_path: Path) -> None:
         cfg = LakeConfig(root_dir=tmp_path)
         cfg.ensure_dirs()
         report = LakeDoctor(cfg).audit_completeness(start_year=2000, end_year=2026)
 
-        assert set(report["datasets"].keys()) == ALL_17_CATEGORIES
-        assert report["summary"]["total_datasets"] == 17
-        assert report["summary"]["missing"] == 17
+        assert set(report["datasets"].keys()) == ALL_18_CATEGORIES
+        assert report["summary"]["total_datasets"] == 18
+        assert report["summary"]["missing"] == 18
         assert report["summary"]["healthy"] == 0
-        assert report["summary"]["p0_issue_count"] >= 17
+        assert report["summary"]["p0_issue_count"] >= 18
 
         # Verify inception-aware missing_years:
         # equities_nse starts 2000 -> 27 years (2000..2026)
@@ -279,7 +284,7 @@ class TestCompletenessAudit:
 
         doc = LakeDoctor(cfg)
         rep = doc.audit_completeness(start_year=yr, end_year=yr)
-        assert rep["summary"]["healthy"] == 17, f"Unexpected issues: {rep['p0_issues']}"
+        assert rep["summary"]["healthy"] == 18, f"Unexpected issues: {rep['p0_issues']}"
         assert rep["summary"]["degraded"] == 0
         assert rep["summary"]["missing"] == 0
         assert rep["summary"]["p0_issue_count"] == 0
@@ -322,7 +327,7 @@ class TestCliUpgrades:
             cli_main(["--data-dir", str(tmp_path / "empty"), "audit", "--start-year", "2000", "--strict", "--json"])
         assert exc.value.code == 1
         payload = json.loads(capsys.readouterr().out)
-        assert set(payload["datasets"].keys()) == ALL_17_CATEGORIES
+        assert set(payload["datasets"].keys()) == ALL_18_CATEGORIES
         assert payload["summary"]["p0_issue_count"] > 0
 
         # Healthy lake -> --strict exits 0
@@ -331,7 +336,7 @@ class TestCliUpgrades:
         _seed_healthy_lake_for_year(healthy_dir, yr, recent_dt)
         cli_main(["--data-dir", str(healthy_dir), "audit", "--start-year", str(yr), "--end-year", str(yr), "--strict"])
         out = capsys.readouterr().out
-        assert "17 healthy" in out
+        assert "18 healthy" in out
 
     def test_cli_backfill_and_seed_cloud_defaults_and_datasets_validation(self, tmp_path: Path) -> None:
         # backfill --start defaults to 2000-01-01
@@ -357,7 +362,7 @@ class TestCliUpgrades:
 
         assert BACKFILL_DATASETS == {
             "equities", "fo", "indices", "amfi", "participant_oi",
-            "participant_vol", "deals", "insider_pit", "actions", "xbrl",
+            "participant_vol", "deals", "insider_pit", "actions", "xbrl", "macro",
         }
 
     def test_run_backfill_datasets_filter_and_unclamped_concalls(self, tmp_path: Path) -> None:
