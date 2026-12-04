@@ -123,7 +123,11 @@ async def run_backfill(
                 await ff.sync_participant_vol(start_date=max(date(2012, 1, 2), start), end_date=eod_end, force=force)
             if _want("deals"):
                 await dd.sync_cash_fii_dii_daily()
+                if hasattr(dd, "backfill_historical_fii_dii"):
+                    await dd.backfill_historical_fii_dii(start_year=max(2002, start.year), end_year=end.year)
                 await dd.sync_bulk_and_block_deals()
+                if hasattr(dd, "sync_bse_bulk_block_deals"):
+                    await dd.sync_bse_bulk_block_deals()
                 await dd.backfill_historical_bulk_block_deals(start_year=max(2005, start.year), end_year=end.year, force=force)
                 await dd.sync_concalls_and_presentations(start_date=start, end_date=end)
             if _want("insider_pit"):
@@ -151,7 +155,12 @@ async def run_backfill(
 
                 async def _call_macro_method(meth) -> None:
                     sig = inspect.signature(meth)
-                    cand_kwargs = {"start_date": start, "end_date": end, "force": force}
+                    cand_kwargs = {
+                        "start_year": start.year,
+                        "start_date": start,
+                        "end_date": end,
+                        "force": force,
+                    }
                     accepted = {k: v for k, v in cand_kwargs.items() if k in sig.parameters}
                     await meth(**accepted)
 
@@ -160,7 +169,9 @@ async def run_backfill(
                 else:
                     if hasattr(macro, "sync_fx_rates"):
                         await _call_macro_method(macro.sync_fx_rates)
-                    if hasattr(macro, "sync_macro_rates"):
+                    if hasattr(macro, "sync_india_macro_rates"):
+                        await _call_macro_method(macro.sync_india_macro_rates)
+                    elif hasattr(macro, "sync_macro_rates"):
                         await _call_macro_method(macro.sync_macro_rates)
 
     LakeDoctor(cfg).run_full_check_and_repair()
@@ -221,6 +232,8 @@ async def run_daily_update(cfg: LakeConfig, lookback_days: int = 7, include_fo: 
         await ff.sync_participant_vol(vol_start, eod_end)
         await dd.sync_cash_fii_dii_daily()
         await dd.sync_bulk_and_block_deals()
+        if hasattr(dd, "sync_bse_bulk_block_deals"):
+            await dd.sync_bse_bulk_block_deals()
         await dd.sync_short_selling()
         await dd.sync_insider_trading_pit(default_start, today)
         await dd.sync_concalls_and_presentations(default_start, today)
@@ -230,6 +243,13 @@ async def run_daily_update(cfg: LakeConfig, lookback_days: int = 7, include_fo: 
         await xbrl_scraper.sync_recent_market_financials_nse()
         await xbrl_scraper.sync_all_market(max_companies=35, force=False)
         await ff.sync_amfi_daily()
+        try:
+            from datalake.scrapers.macro import MacroScraper
+
+            macro = MacroScraper(http, state, cfg)
+            await macro.sync_all(start_year=max(2000, default_start.year))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[Daily Macro] Macro/FX sync skipped: %s", exc)
 
     LakeDoctor(cfg).run_full_check_and_repair()
 
@@ -242,6 +262,7 @@ async def run_xbrl_sync(
     limit: int | None,
     force: bool = False,
     upgrade_sparse: bool = False,
+    comprehensive: bool = False,
 ) -> None:
     cfg.ensure_dirs()
     state = StateStore(cfg.state_db_path)
@@ -249,15 +270,20 @@ async def run_xbrl_sync(
         xbrl = XBRLScraper(http, state, cfg)
         dd = DealsAndDocumentsScraper(http, state, cfg)
         if all_market:
-            synced_syms, synced_scrips = await xbrl.sync_all_market(
-                max_companies=limit, force=force, upgrade_sparse=upgrade_sparse
-            )
+            kwargs_am = {"max_companies": limit, "force": force, "upgrade_sparse": upgrade_sparse}
+            if comprehensive:
+                kwargs_am["comprehensive"] = True
+            synced_syms, synced_scrips = await xbrl.sync_all_market(**kwargs_am)
             if synced_scrips or synced_syms:
                 await dd.sync_annual_reports_bse(synced_scrips[:200], symbols=synced_syms[:200])
             return
         for sym in symbols:
             try:
-                await xbrl.sync_symbol_financials_nse(sym)
+                if comprehensive and hasattr(xbrl, "sync_symbol_financials_comprehensive"):
+                    scrip = xbrl._resolve_bse_scrip_for_symbol(sym)
+                    await xbrl.sync_symbol_financials_comprehensive(sym, scrip_code=scrip)
+                else:
+                    await xbrl.sync_symbol_financials_nse(sym)
                 await xbrl.sync_symbol_shareholding_nse(sym)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("[XBRL CLI] Failed symbol %s: %s", sym, exc)
@@ -281,7 +307,10 @@ async def run_financials(cfg: LakeConfig, symbol: str, comprehensive: bool = Fal
     sym = symbol.strip().upper()
     async with ResilientHTTPClient() as http:
         xbrl = _XBRLScraper(http, state, cfg)
-        if comprehensive and hasattr(xbrl, "sync_symbol_comprehensive"):
+        if comprehensive and hasattr(xbrl, "sync_symbol_financials_comprehensive"):
+            scrip = xbrl._resolve_bse_scrip_for_symbol(sym) if hasattr(xbrl, "_resolve_bse_scrip_for_symbol") else None
+            await xbrl.sync_symbol_financials_comprehensive(sym, scrip_code=scrip)
+        elif comprehensive and hasattr(xbrl, "sync_symbol_comprehensive"):
             await xbrl.sync_symbol_comprehensive(sym)
         else:
             await xbrl.sync_symbol_financials_nse(sym)
@@ -387,6 +416,7 @@ def main(argv: list[str] | None = None) -> None:
     p_xb.add_argument("--limit", type=int, default=None, help="Optional cap when running --all-market")
     p_xb.add_argument("--force", action="store_true", help="Force re-sync even if symbols already completed in state.db")
     p_xb.add_argument("--upgrade-sparse", action="store_true", help="Re-sync symbols that only have sparse BSE P&L rows (no Balance Sheet)")
+    p_xb.add_argument("--comprehensive", action="store_true", help="Also run 12Y Balance Sheet & Cash Flow fallback (NSE XBRL + BSE + Screener)")
 
     # 3b. financials
     p_fin = sub.add_parser("financials", help="Pull complete P&L, Balance Sheet & Cash Flow for a symbol via XBRL")
@@ -488,7 +518,16 @@ def main(argv: list[str] | None = None) -> None:
         syms = [s.strip() for s in args.symbols.split(",") if s.strip()]
         scrips = [s.strip() for s in args.bse_scrips.split(",") if s.strip()]
         asyncio.run(
-            run_xbrl_sync(cfg, syms, scrips, args.all_market, args.limit, force=args.force, upgrade_sparse=args.upgrade_sparse)
+            run_xbrl_sync(
+                cfg,
+                syms,
+                scrips,
+                args.all_market,
+                args.limit,
+                force=args.force,
+                upgrade_sparse=args.upgrade_sparse,
+                comprehensive=args.comprehensive,
+            )
         )
         print_status(cfg)
     elif args.cmd == "financials":
@@ -502,7 +541,7 @@ def main(argv: list[str] | None = None) -> None:
                 c for c in (
                     "Symbol", "PeriodEnd", "PeriodType", "NatureOfReport",
                     "Sales_Cr", "NetProfit_Cr", "BasicEPS_Rs",
-                    "EquityCapital_Cr", "Reserves_Cr", "TotalAssets_Cr", "OperatingCashFlow_Cr",
+                    "EquityCapital_Cr", "Reserves_Cr", "Borrowings_Cr", "TotalAssets_Cr", "CFO_Cr", "OperatingCashFlow_Cr", "FCF_Cr",
                 )
                 if c in fin_df.columns
             ]

@@ -393,7 +393,8 @@ class TestPass4cCliUpgrades:
             inst.sync_symbol_financials_nse = AsyncMock()
             inst.sync_symbol_financials_bse = AsyncMock()
             inst._resolve_bse_scrip_for_symbol = lambda s: "500325"
-            # Remove auto-mocked sync_symbol_comprehensive so fallback NSE+BSE path runs
+            # Remove auto-mocked comprehensive hooks so fallback NSE+BSE path runs
+            del inst.sync_symbol_financials_comprehensive
             del inst.sync_symbol_comprehensive
 
             cli_main(["--data-dir", str(tmp_path), "financials", "reliance", "--comprehensive", "--json"])
@@ -405,3 +406,25 @@ class TestPass4cCliUpgrades:
         assert len(rows) == 1
         assert rows[0]["Symbol"] == "RELIANCE"
         assert rows[0]["OperatingCashFlow_Cr"] == pytest.approx(155000.0)
+
+
+def test_cli_financials_comprehensive_calls_sync_symbol_financials_comprehensive(tmp_path: Path) -> None:
+    cfg = LakeConfig(root_dir=tmp_path)
+    cfg.ensure_dirs()
+    from datalake.cli import run_financials
+
+    class _FakeHTTP:
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            return None
+
+    with (
+        patch("datalake.cli.ResilientHTTPClient", return_value=_FakeHTTP()),
+        patch("datalake.scrapers.xbrl.XBRLScraper") as mock_xbrl_cls,
+    ):
+        inst = mock_xbrl_cls.return_value
+        inst.sync_symbol_financials_comprehensive = AsyncMock(return_value={"total_rows": 54})
+        inst._resolve_bse_scrip_for_symbol = lambda sym: "500325"
+        asyncio.run(run_financials(cfg, "RELIANCE", comprehensive=True))
+        inst.sync_symbol_financials_comprehensive.assert_awaited_once_with("RELIANCE", scrip_code="500325")

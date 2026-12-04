@@ -397,7 +397,9 @@ class TestCliUpgrades:
                     "sync_participant_oi",
                     "sync_participant_vol",
                     "sync_cash_fii_dii_daily",
+                    "backfill_historical_fii_dii",
                     "sync_bulk_and_block_deals",
+                    "sync_bse_bulk_block_deals",
                     "backfill_historical_bulk_block_deals",
                     "sync_insider_trading_pit",
                     "sync_concalls_and_presentations",
@@ -423,6 +425,11 @@ class TestCliUpgrades:
             mock_dd_cls.return_value.sync_concalls_and_presentations.assert_awaited_once_with(
                 start_date=date(2010, 1, 1),
                 end_date=date(2025, 12, 31),
+            )
+            mock_dd_cls.return_value.sync_bse_bulk_block_deals.assert_awaited_once()
+            mock_dd_cls.return_value.backfill_historical_fii_dii.assert_awaited_once_with(
+                start_year=2010,
+                end_year=2025,
             )
             # Non-selected datasets must NOT have been called
             mock_eq_cls.return_value.sync_range.assert_not_awaited()

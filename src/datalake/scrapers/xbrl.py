@@ -270,7 +270,11 @@ class XBRLScraper:
         return set(has_bs[~has_bs].index.tolist())
 
     async def sync_all_market(
-        self, max_companies: int | None = None, force: bool = False, upgrade_sparse: bool = False
+        self,
+        max_companies: int | None = None,
+        force: bool = False,
+        upgrade_sparse: bool = False,
+        comprehensive: bool = False,
     ) -> tuple[list[str], list[str]]:
         nse_master = self.cfg.root_dir / "universe" / "nse_equity_master.parquet"
         bse_master = self.cfg.root_dir / "universe" / "bse_scrip_master.parquet"
@@ -300,7 +304,10 @@ class XBRLScraper:
                     async with sem:
                         if force or s not in done_fin:
                             try:
-                                await self.sync_symbol_financials_nse(s)
+                                if comprehensive:
+                                    await self.sync_symbol_financials_comprehensive(s, scrip_code=sym_to_scrip.get(s))
+                                else:
+                                    await self.sync_symbol_financials_nse(s)
                             except Exception as exc:
                                 logger.warning("[XBRL All-Market] NSE Financials failed for %s: %s", s, exc)
                         if force or s not in done_shp:
