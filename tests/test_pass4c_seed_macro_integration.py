@@ -191,8 +191,8 @@ class TestMacroFxAndFactorReturns:
         fx_df = pd.DataFrame(
             {
                 "Date": [pd.Timestamp("2005-01-03"), pd.Timestamp("2015-01-05"), pd.Timestamp("2025-01-06")],
-                "USD_INR": [43.5, 63.3, 85.8],
-                "EUR_INR": [58.1, 75.5, 88.9],
+                "USDINR": [43.5, 63.3, 85.8],
+                "EURINR": [58.1, 75.5, 88.9],
             }
         )
         write_parquet_atomic(fx_df, tmp_path / "macro" / "fx_rates_inr.parquet")
@@ -222,7 +222,7 @@ class TestMacroFxAndFactorReturns:
             assert len(fx_all) == 3
             fx_sub = eng.fx_rates(start="2010-01-01", end="2020-01-01")
             assert len(fx_sub) == 1
-            assert float(fx_sub.iloc[0]["USD_INR"]) == pytest.approx(63.3)
+            assert float(fx_sub.iloc[0]["USDINR"]) == pytest.approx(63.3)
             assert eng.fx_rates(start="2025-01-01", end="2020-01-01").empty
 
             mac_sub = eng.macro_rates(start="2008-01-01")
@@ -257,7 +257,7 @@ class TestMacroFxAndFactorReturns:
         fx_p = tmp_path / "fx_rates_inr.parquet"
         mac_p = tmp_path / "india_macro_rates.parquet"
         write_parquet_atomic(
-            pd.DataFrame({"Date": [pd.Timestamp("2024-01-02"), pd.Timestamp("2025-01-02")], "USD_INR": [83.2, 85.7]}),
+            pd.DataFrame({"Date": [pd.Timestamp("2024-01-02"), pd.Timestamp("2025-01-02")], "USDINR": [83.2, 85.7]}),
             fx_p,
         )
         write_parquet_atomic(
@@ -273,7 +273,7 @@ class TestMacroFxAndFactorReturns:
             ):
                 fx = cli.fx_rates(start="2025-01-01")
                 mac = cli.macro_rates(end="2024-12-31")
-            assert len(fx) == 1 and float(fx.iloc[0]["USD_INR"]) == pytest.approx(85.7)
+            assert len(fx) == 1 and float(fx.iloc[0]["USDINR"]) == pytest.approx(85.7)
             assert len(mac) == 1 and float(mac.iloc[0]["RBIRepo_Pct"]) == pytest.approx(6.5)
         finally:
             cli.close()
@@ -291,7 +291,7 @@ class TestMacroFxAndFactorReturns:
         recent_dt = today - timedelta(days=1)
         (tmp_path / "macro").mkdir(parents=True, exist_ok=True)
         write_parquet_atomic(
-            pd.DataFrame({"Date": [pd.Timestamp(recent_dt)], "USD_INR": [86.0]}),
+            pd.DataFrame({"Date": [pd.Timestamp(recent_dt)], "USDINR": [86.0]}),
             tmp_path / "macro" / "fx_rates_inr.parquet",
         )
         rep_ok = doc.audit_completeness(start_year=today.year, end_year=today.year)
@@ -428,3 +428,89 @@ def test_cli_financials_comprehensive_calls_sync_symbol_financials_comprehensive
         inst._resolve_bse_scrip_for_symbol = lambda sym: "500325"
         asyncio.run(run_financials(cfg, "RELIANCE", comprehensive=True))
         inst.sync_symbol_financials_comprehensive.assert_awaited_once_with("RELIANCE", scrip_code="500325")
+
+
+def test_remote_financials_chronological_sort_and_dedup(tmp_path: Path) -> None:
+    """RemoteLakeClient.financials() sorts DD-MM-YYYY / ISO PeriodEnd chronologically and deduplicates like UnifiedLakeEngine."""
+    fin_p = tmp_path / "xbrl_financials.parquet"
+    write_parquet_atomic(
+        pd.DataFrame([
+            {"Symbol": "TCS", "PeriodType": "Quarterly", "PeriodEnd": "31-03-2024", "NatureOfReport": "Consolidated", "FilingDate": "2024-04-15", "Sales_Cr": 100.0},
+            {"Symbol": "TCS", "PeriodType": "Quarterly", "PeriodEnd": "30-06-2024", "NatureOfReport": "Standalone", "FilingDate": "2024-07-15", "Sales_Cr": 90.0},
+            {"Symbol": "TCS", "PeriodType": "Quarterly", "PeriodEnd": "30-06-2024", "NatureOfReport": "Consolidated", "FilingDate": "2024-07-15", "Sales_Cr": 110.0},
+            {"Symbol": "TCS", "PeriodType": "Quarterly", "PeriodEnd": "30-09-2024", "NatureOfReport": "Consolidated", "FilingDate": "2024-10-15", "Sales_Cr": 120.0},
+            {"Symbol": "TCS", "PeriodType": "Quarterly", "PeriodEnd": "31-12-2024", "NatureOfReport": "Consolidated", "FilingDate": "2025-01-15", "Sales_Cr": 130.0},
+        ]),
+        fin_p,
+    )
+
+    cli = RemoteLakeClient("user/bfinance-datalake", load_httpfs=False, use_pack=False)
+    try:
+        with patch.object(cli, "_ensure_httpfs"), patch.object(cli, "_resolve_cdn_url", return_value=fin_p.as_posix()):
+            df = cli.financials("TCS", period_type="Quarterly", use_pack=False)
+        assert list(df["PeriodEnd"]) == ["31-03-2024", "30-06-2024", "30-09-2024", "31-12-2024"]
+        assert list(df["Sales_Cr"]) == [100.0, 110.0, 120.0, 130.0]
+
+        # Also verify pack dossier path deduplicates & sorts chronologically
+        cli.use_pack = True
+        cli._dossier_cache["TCS"] = {
+            "financials": pd.DataFrame([
+                {"Symbol": "TCS", "PeriodType": "Quarterly", "PeriodEnd": "31-12-2024", "NatureOfReport": "Consolidated", "Sales_Cr": 130.0},
+                {"Symbol": "TCS", "PeriodType": "Quarterly", "PeriodEnd": "30-06-2024", "NatureOfReport": "Consolidated", "Sales_Cr": 110.0},
+                {"Symbol": "TCS", "PeriodType": "Quarterly", "PeriodEnd": "31-03-2024", "NatureOfReport": "Consolidated", "Sales_Cr": 100.0},
+            ])
+        }
+        pack_df = cli.financials("TCS", period_type="Quarterly", use_pack=True)
+        assert list(pack_df["PeriodEnd"]) == ["31-03-2024", "30-06-2024", "31-12-2024"]
+    finally:
+        cli.close()
+
+
+def test_remote_corporate_actions_merges_bse_nse_fallback_and_seed() -> None:
+    """RemoteLakeClient.corporate_actions() merges BSE->NSE split fallback and pre-2007 seed actions without double-counting."""
+    cli = RemoteLakeClient("user/bfinance-datalake", load_httpfs=False, use_pack=True)
+    bse_idx = {
+        "tickers": {"500209": {"meta": {"symbol": "INFY", "bse_code": "500209", "isin": "INE009A01021"}}},
+        "aliases": {},
+        "bse_to_symbol": {},
+        "isin_to_symbol": {"INE009A01021": "500209"},
+    }
+    nse_idx = {
+        "tickers": {"INFY": {"meta": {"bse_code": "500209", "isin": "INE009A01021"}}},
+        "aliases": {"INFOSYSTCH": "INFY"},
+        "bse_to_symbol": {"500209": "INFY"},
+        "isin_to_symbol": {"INE009A01021": "INFY"},
+    }
+    cli._ticker_index_loaded = True
+    cli._ticker_index = nse_idx
+    cli._ticker_index_loaded_nse = True
+    cli._ticker_index_nse = nse_idx
+    cli._ticker_index_loaded_bse = True
+    cli._ticker_index_bse = bse_idx
+
+    # BSE dossier has 2015 bonus & dividend, missing 2006-07-13 NSE bonus and pre-2007 INFY seed (2000-01-27, 2004-07-01)
+    cli._dossier_cache["500209"] = {
+        "actions_bse": pd.DataFrame([
+            {"scrip_code": "500209", "ExDate": "2015-06-15", "ActionType": "BONUS", "DividendPerShareRs": 0.0, "ShareMultiplier": 2.0},
+            {"scrip_code": "500209", "ExDate": "2020-05-01", "ActionType": "DIVIDEND", "DividendPerShareRs": 12.0, "ShareMultiplier": 1.0},
+        ])
+    }
+    cli._dossier_cache["INFY"] = {
+        "actions": pd.DataFrame([
+            {"symbol": "INFY", "ExDate": "2006-07-13", "ActionType": "BONUS", "DividendPerShareRs": 0.0, "ShareMultiplier": 2.0},
+            {"symbol": "INFY", "ExDate": "2015-06-16", "ActionType": "BONUS", "DividendPerShareRs": 0.0, "ShareMultiplier": 2.0},
+        ])
+    }
+
+    try:
+        bse_ca = cli.corporate_actions("500209", exchange="BSE", use_pack=True)
+        ex_dates = set(bse_ca["ExDate"].dt.strftime("%Y-%m-%d"))
+        assert {"2000-01-27", "2004-07-01", "2006-07-13", "2015-06-15", "2020-05-01"}.issubset(ex_dates)
+        # 2015-06-16 NSE bonus within 5d of BSE 2015-06-15 must not double-count
+        assert "2015-06-16" not in ex_dates
+
+        nse_ca = cli.corporate_actions("INFY", exchange="NSE", use_pack=True)
+        nse_dates = set(nse_ca["ExDate"].dt.strftime("%Y-%m-%d"))
+        assert {"2000-01-27", "2004-07-01", "2006-07-13", "2015-06-16"}.issubset(nse_dates)
+    finally:
+        cli.close()

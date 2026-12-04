@@ -1246,7 +1246,50 @@ class RemoteLakeClient:
         self._dossier_cache[canon] = res
         return res
 
-    def financials(self, symbol: str, period_type: str = "Quarterly", use_pack: bool | None = None) -> pd.DataFrame:
+    @staticmethod
+    def _dedup_and_sort_financials(df: pd.DataFrame, consolidated: bool = True) -> pd.DataFrame:
+        """Deduplicate and sort financial statements chronologically by parsed PeriodEnd."""
+        if df.empty or "PeriodEnd" not in df.columns:
+            return df.reset_index(drop=True)
+        out = df.copy()
+        pe_iso = pd.to_datetime(out["PeriodEnd"], format="ISO8601", errors="coerce")
+        pe_mix = pd.to_datetime(out["PeriodEnd"], format="mixed", dayfirst=True, errors="coerce")
+        out["_pe_dt"] = pe_iso.fillna(pe_mix)
+        out["_pe_key"] = out["_pe_dt"].dt.strftime("%Y-%m-%d").fillna(
+            out["PeriodEnd"].astype(str).str.strip()
+        )
+        if "FilingDate" in out.columns:
+            f_iso = pd.to_datetime(out["FilingDate"], format="ISO8601", errors="coerce")
+            f_mix = pd.to_datetime(out["FilingDate"], format="mixed", dayfirst=True, errors="coerce")
+            out["_f_dt"] = f_iso.fillna(f_mix).fillna(pd.Timestamp("1900-01-01"))
+        else:
+            out["_f_dt"] = pd.Timestamp("1900-01-01")
+
+        subset_cols = ["PeriodType", "_pe_key"] if "PeriodType" in out.columns else ["_pe_key"]
+        sort_cols = ["_pe_dt", "_pe_key"] + (["PeriodType"] if "PeriodType" in out.columns else [])
+        if "NatureOfReport" in out.columns:
+            is_cons = out["NatureOfReport"].astype(str).str.lower().str.contains("consolidated")
+            out["_nat_prio"] = is_cons if consolidated else ~is_cons
+            out = (
+                out.sort_values([*sort_cols, "_nat_prio", "_f_dt"])
+                .drop_duplicates(subset=subset_cols, keep="last")
+                .drop(columns=["_nat_prio", "_f_dt", "_pe_key"])
+            )
+        else:
+            out = (
+                out.sort_values([*sort_cols, "_f_dt"])
+                .drop_duplicates(subset=subset_cols, keep="last")
+                .drop(columns=["_f_dt", "_pe_key"])
+            )
+        return out.sort_values(["_pe_dt", "PeriodEnd"]).drop(columns=["_pe_dt"]).reset_index(drop=True)
+
+    def financials(
+        self,
+        symbol: str,
+        period_type: str = "Quarterly",
+        use_pack: bool | None = None,
+        consolidated: bool = True,
+    ) -> pd.DataFrame:
         """Stream a company's Ind-AS XBRL Financials over HTTPS."""
         should_use_pack = self.use_pack if use_pack is None else use_pack
         if should_use_pack:
@@ -1254,8 +1297,8 @@ class RemoteLakeClient:
             if "financials" in dos:
                 df = dos["financials"]
                 if not df.empty and "PeriodType" in df.columns:
-                    return df[df["PeriodType"].astype(str).str.lower() == period_type.lower()].reset_index(drop=True)
-                return df
+                    df = df[df["PeriodType"].astype(str).str.lower() == period_type.lower()].reset_index(drop=True)
+                return self._dedup_and_sort_financials(df, consolidated=consolidated)
             if self._load_ticker_index() is not None:
                 return pd.DataFrame()
         self._ensure_httpfs()
@@ -1264,10 +1307,15 @@ class RemoteLakeClient:
             return pd.DataFrame()
         aliases = self._all_aliases_for_symbol(symbol, "NSE")
         ph = ", ".join(["?"] * len(aliases))
-        return self._safe_query(
-            f"SELECT * FROM read_parquet('{url}') WHERE Symbol IN ({ph}) AND PeriodType = ? ORDER BY PeriodEnd ASC",
+        df = self._safe_query(
+            f"""
+            SELECT * FROM read_parquet('{url}')
+            WHERE Symbol IN ({ph}) AND PeriodType = ?
+            ORDER BY COALESCE(TRY_CAST(PeriodEnd AS DATE), CAST(TRY_STRPTIME(CAST(PeriodEnd AS VARCHAR), '%d-%m-%Y') AS DATE)) ASC, PeriodEnd ASC
+            """,
             [*aliases, period_type],
         )
+        return self._dedup_and_sort_financials(df, consolidated=consolidated)
 
     fundamentals = financials
 
@@ -1354,6 +1402,8 @@ class RemoteLakeClient:
         include_non_adjusting: bool = True,
     ) -> pd.DataFrame:
         """Stream parsed corporate actions (splits, bonuses, dividends) from NSE or BSE."""
+        from datalake.adjuster import OHLCVAdjuster
+
         def _norm_ca(frame: pd.DataFrame) -> pd.DataFrame:
             if frame.empty:
                 return frame
@@ -1374,37 +1424,120 @@ class RemoteLakeClient:
                 out = out[(div > 0.0) | ((sm > 0.0) & (sm != 1.0))].reset_index(drop=True)
             return out
 
+        def _enrich_actions(
+            primary_df: pd.DataFrame,
+            sym_key: str,
+            exch_name: str,
+            can_lookup_idx: bool,
+        ) -> pd.DataFrame:
+            out_df = primary_df
+            nse_sym: str | None = None
+            if exch_name == "BSE" and (can_lookup_idx or not sym_key.isdigit()):
+                nse_sym = self._resolve_nse_symbol_for_bse(sym_key)
+                if nse_sym:
+                    nse_act = pd.DataFrame()
+                    if should_use_pack:
+                        try:
+                            nse_act = _norm_ca(self.dossier(nse_sym).get("actions", pd.DataFrame()))
+                        except Exception:
+                            nse_act = pd.DataFrame()
+                    if nse_act.empty and not should_use_pack and not can_lookup_idx:
+                        pass
+                    elif nse_act.empty:
+                        try:
+                            nse_act = self.corporate_actions(
+                                nse_sym,
+                                exchange="NSE",
+                                use_pack=use_pack,
+                                include_non_adjusting=include_non_adjusting,
+                            )
+                        except Exception:
+                            nse_act = pd.DataFrame()
+                    if not nse_act.empty:
+                        if not out_df.empty:
+                            out_df = out_df.copy()
+                            if "DividendPerShareRs" not in out_df.columns:
+                                out_df["DividendPerShareRs"] = 0.0
+                            if "ShareMultiplier" not in out_df.columns:
+                                out_df["ShareMultiplier"] = 1.0
+                            if "ActionType" not in out_df.columns:
+                                out_df["ActionType"] = "OTHER"
+                        out_df = OHLCVAdjuster._merge_missing_splits(
+                            out_df,
+                            nse_act,
+                            include_non_adjusting=include_non_adjusting,
+                            tolerance_days=5,
+                        )
+
+            seed_key = self._resolve_for_exchange(sym_key, exch_name) if can_lookup_idx else sym_key
+            seed_df = get_seed_actions(seed_key, exchange=exch_name)
+            if seed_df.empty and seed_key != sym_key:
+                seed_df = get_seed_actions(sym_key, exchange=exch_name)
+            if seed_df.empty and exch_name == "NSE" and can_lookup_idx:
+                for alias in self._all_aliases_for_symbol(sym_key, "NSE"):
+                    seed_df = get_seed_actions(alias, exchange="NSE")
+                    if not seed_df.empty:
+                        break
+            elif seed_df.empty and exch_name == "BSE" and nse_sym:
+                seed_df = get_seed_actions(nse_sym, exchange="BSE")
+
+            if not seed_df.empty:
+                if not include_non_adjusting:
+                    seed_df = seed_df[["ExDate", "ActionType", "DividendPerShareRs", "ShareMultiplier"]]
+                if not out_df.empty:
+                    if "DividendPerShareRs" not in out_df.columns:
+                        out_df = out_df.copy()
+                        out_df["DividendPerShareRs"] = 0.0
+                    if "ShareMultiplier" not in out_df.columns:
+                        out_df = out_df.copy()
+                        out_df["ShareMultiplier"] = 1.0
+                    if "ActionType" not in out_df.columns:
+                        out_df = out_df.copy()
+                        out_df["ActionType"] = "OTHER"
+                out_df = OHLCVAdjuster._merge_missing_splits(
+                    out_df,
+                    seed_df,
+                    include_non_adjusting=include_non_adjusting,
+                    tolerance_days=5,
+                )
+            return _norm_ca(out_df)
+
         sym, exch, _ = self._parse_symbol_and_exchange(symbol, exchange)
         should_use_pack = self.use_pack if use_pack is None else use_pack
+        idx_loaded = bool(
+            should_use_pack
+            or getattr(self, "_ticker_index_loaded", False)
+            or getattr(self, f"_ticker_index_loaded_{exch.lower()}", False)
+        )
         if should_use_pack:
             dos = self.dossier(sym)
             key = "actions_bse" if exch == "BSE" and "actions_bse" in dos else "actions"
             if key in dos:
-                return _norm_ca(dos[key])
+                return _enrich_actions(_norm_ca(dos[key]), sym, exch, idx_loaded)
             if "actions_bse" in dos:
-                return _norm_ca(dos["actions_bse"])
+                return _enrich_actions(_norm_ca(dos["actions_bse"]), sym, "BSE", idx_loaded)
 
         self._ensure_httpfs()
         if exch == "BSE":
             url = self._resolve_cdn_url(self._asset_url("actions", "bse_corporate_actions.parquet"))
             if not url:
-                return pd.DataFrame()
+                return _enrich_actions(pd.DataFrame(), sym, "BSE", idx_loaded)
             bse_key = self._resolve_for_exchange(sym, "BSE")
             df = self._safe_query(
                 f"SELECT * FROM read_parquet('{url}') WHERE (CAST(scrip_code AS VARCHAR) = ? OR UPPER(short_name) = ?)",
                 [bse_key, sym],
             )
-            return _norm_ca(df)
+            return _enrich_actions(_norm_ca(df), sym, "BSE", idx_loaded)
         url = self._resolve_cdn_url(self._asset_url("actions", "nse_corporate_actions.parquet"))
         if not url:
-            return pd.DataFrame()
+            return _enrich_actions(pd.DataFrame(), sym, "NSE", idx_loaded)
         aliases = self._all_aliases_for_symbol(sym, "NSE")
         ph = ", ".join(["?"] * len(aliases))
         df = self._safe_query(
             f"SELECT * FROM read_parquet('{url}') WHERE symbol IN ({ph})",
             aliases,
         )
-        return _norm_ca(df)
+        return _enrich_actions(_norm_ca(df), sym, "NSE", idx_loaded)
 
     def index_history(
         self,

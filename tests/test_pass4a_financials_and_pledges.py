@@ -265,3 +265,79 @@ def test_sync_symbol_financials_comprehensive_uses_only_official_nse_and_bse(tmp
     assert row["Borrowings_Cr"] == pytest.approx(374421.0)
     assert row["CFO_Cr"] == pytest.approx(192113.0)
     assert row["FCF_Cr"] == pytest.approx(69197.0)
+
+
+def test_sync_symbol_financials_comprehensive_bse_collision_never_overwrites_nse_xbrl(tmp_path: Path):
+    """Overlapping BSE P&L-only rows (even across DD-MM-YYYY vs YYYY-MM-DD PeriodEnd) must never overwrite or duplicate NSE XBRL rows."""
+    cfg, state = _make_cfg(tmp_path)
+    fin_path = cfg.root_dir / "fundamentals" / "xbrl_financials.parquet"
+
+    # Pre-seed an older DD-MM-YYYY format NSE_XBRL row for 31-03-2025 to verify date-normalized dedup
+    pd.DataFrame([
+        {
+            "Symbol": "RELIANCE",
+            "NatureOfReport": "Consolidated",
+            "PeriodType": "Annual",
+            "PeriodStart": "2024-04-01",
+            "PeriodEnd": "31-03-2025",
+            "FilingDate": "2025-04-25",
+            "Source": "NSE_XBRL",
+            "SourceURL": "https://nsearchives.nseindia.com/corporate/xbrl/INDAS_REL_FY25.xml",
+            "Sales_Cr": 980136.0,
+            "NetProfit_Cr": 81309.0,
+            "Reserves_Cr": 829668.0,
+            "TotalAssets_Cr": 1950121.0,
+            "CFO_Cr": 178703.0,
+        }
+    ]).to_parquet(fin_path, index=False)
+
+    nse_integrated_payload = {
+        "data": [
+            {
+                "symbol": "RELIANCE",
+                "consolidated": "Consolidated",
+                "period": "Annual",
+                "qe_Date": "31-MAR-2026",
+                "filingDate": "24-Apr-2026",
+                "xbrl": "https://nsearchives.nseindia.com/corporate/xbrl/INDAS_REL_FY26.xml",
+            }
+        ]
+    }
+    # BSE returns: Mar-26 (collides with 2026-03-31), Mar-25 (collides with DD-MM-YYYY 31-03-2025), and Mar-21 (genuinely missing)
+    ann_html = (
+        "<tr><td>(In Cr.)</td><td>Mar-26</td><td>Mar-25</td><td>Mar-21</td></tr>"
+        "<tr><td>Revenue</td><td>999999</td><td>888888</td><td>466924</td></tr>"
+        "<tr><td>Net Profit</td><td>11111</td><td>22222</td><td>53739</td></tr>"
+        "<tr><td>EPS</td><td>10.0</td><td>20.0</td><td>75.2</td></tr>"
+    )
+    http = _RouterHTTP([
+        ("integrated-filing-results", _FakeResp(200, json.dumps(nse_integrated_payload))),
+        ("corporates-financial-results", _FakeResp(200, "[]")),
+        ("INDAS_REL_FY26.xml", _FakeResp(200, content=FULL_INDAS_ANNUAL_XBRL)),
+        ("GetReportNewFor_Result", _FakeResp(200, json.dumps({"QtlyinCr": "", "AnninCr": ann_html}))),
+        ("PeerGp", _FakeResp(200, "[]")),
+    ])
+    scraper = XBRLScraper(http, state, cfg)  # type: ignore[arg-type]
+    asyncio.run(scraper.sync_symbol_financials_comprehensive("RELIANCE", scrip_code="500325"))
+
+    df = pd.read_parquet(fin_path)
+    assert len(df) == 3
+
+    fy26 = df[df["PeriodEnd"] == "2026-03-31"]
+    assert len(fy26) == 1
+    assert fy26.iloc[0]["Source"] == "NSE_XBRL"
+    assert fy26.iloc[0]["Sales_Cr"] == pytest.approx(1075675.0)
+    assert fy26.iloc[0]["Reserves_Cr"] == pytest.approx(890498.0)
+    assert fy26.iloc[0]["CFO_Cr"] == pytest.approx(192113.0)
+    assert fy26.iloc[0]["FCF_Cr"] == pytest.approx(69197.0)
+
+    fy25 = df[df["PeriodEnd"] == "31-03-2025"]
+    assert len(fy25) == 1
+    assert fy25.iloc[0]["Source"] == "NSE_XBRL"
+    assert fy25.iloc[0]["Sales_Cr"] == pytest.approx(980136.0)
+    assert fy25.iloc[0]["Reserves_Cr"] == pytest.approx(829668.0)
+
+    fy21 = df[df["PeriodEnd"] == "2021-03-31"]
+    assert len(fy21) == 1
+    assert fy21.iloc[0]["Source"] == "BSE_API"
+    assert fy21.iloc[0]["Sales_Cr"] == pytest.approx(466924.0)

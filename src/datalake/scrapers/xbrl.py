@@ -558,12 +558,44 @@ class XBRLScraper:
                 existing = read_table_safe(target)
                 key_cols = ["Symbol", "NatureOfReport", "PeriodType", "PeriodEnd"]
                 if not existing.empty and all(c in existing.columns for c in key_cols):
-                    existing_keys = set(
-                        existing[key_cols].astype(str).itertuples(index=False, name=None)
+                    def _norm_fin_key_set(frame: pd.DataFrame) -> set[tuple[str, str, str, str]]:
+                        pe_iso = pd.to_datetime(
+                            frame["PeriodEnd"], format="ISO8601", errors="coerce"
+                        )
+                        pe_mix = pd.to_datetime(
+                            frame["PeriodEnd"], format="mixed", dayfirst=True, errors="coerce"
+                        )
+                        pe_norm = pe_iso.fillna(pe_mix).dt.strftime("%Y-%m-%d").fillna(
+                            frame["PeriodEnd"].astype(str).str.strip()
+                        )
+                        return set(
+                            zip(
+                                frame["Symbol"].astype(str).str.strip().str.upper(),
+                                frame["NatureOfReport"].astype(str).str.strip().str.lower(),
+                                frame["PeriodType"].astype(str).str.strip().str.lower(),
+                                pe_norm,
+                            )
+                        )
+
+                    existing_keys = _norm_fin_key_set(existing)
+                    bse_pe_iso = pd.to_datetime(
+                        bse_df["PeriodEnd"], format="ISO8601", errors="coerce"
+                    )
+                    bse_pe_mix = pd.to_datetime(
+                        bse_df["PeriodEnd"], format="mixed", dayfirst=True, errors="coerce"
+                    )
+                    bse_pe_norm = bse_pe_iso.fillna(bse_pe_mix).dt.strftime("%Y-%m-%d").fillna(
+                        bse_df["PeriodEnd"].astype(str).str.strip()
                     )
                     keep_mask = [
-                        tuple(str(r[c]) for c in key_cols) not in existing_keys
-                        for _, r in bse_df.iterrows()
+                        (
+                            str(r["Symbol"]).strip().upper(),
+                            str(r["NatureOfReport"]).strip().lower(),
+                            str(r["PeriodType"]).strip().lower(),
+                            str(pe_val),
+                        )
+                        not in existing_keys
+                        for (_, r), pe_val in zip(bse_df.iterrows(), bse_pe_norm)
                     ]
                     bse_df = bse_df[keep_mask].reset_index(drop=True)
             if not bse_df.empty:
@@ -573,7 +605,7 @@ class XBRLScraper:
                     dedup_cols=["Symbol", "NatureOfReport", "PeriodType", "PeriodEnd"],
                     sort_cols=["Symbol", "PeriodEnd", "PeriodType"],
                 )
-            self.state.record("xbrl_financials_symbol", sym, "OK", len(rows))
+                self.state.record("xbrl_financials_symbol", sym, "OK", len(rows))
         return len(rows)
 
     async def sync_symbol_financials_nse(self, symbol: str) -> None:
