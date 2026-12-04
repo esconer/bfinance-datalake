@@ -72,10 +72,10 @@ class DerivativesEODScraper:
 
                 logger.info("[F&O %s %d] Fetching %d pending weekdays in 22-day micro-batches...", exch, year, len(pending))
 
-                async def _worker(d: date):
+                async def _worker(d: date, _exch: str = exch):
                     async with sem:
                         try:
-                            if exch == "NSE":
+                            if _exch == "NSE":
                                 df, raw_b, url = await self.fetch_nse_fo_day(d)
                             else:
                                 df, raw_b, url = await self.fetch_bse_fo_day(d)

@@ -226,7 +226,7 @@ class LakeDoctor:
         if self.cfg.state_db_path.exists():
             conn = None
             try:
-                conn = sqlite3.connect(self.cfg.state_db_path)
+                conn = sqlite3.connect(self.cfg.state_db_path, timeout=30.0)
                 res = conn.execute("PRAGMA integrity_check;").fetchone()
                 if not res or res[0] != "ok":
                     raise sqlite3.DatabaseError("PRAGMA integrity_check failed")
@@ -272,11 +272,24 @@ class LakeDoctor:
                     except Exception as exc:
                         logger.warning("[Doctor] Failed migrating %s: %s", pq_mo.name, exc)
 
+        _sym_targets = {
+            "fundamentals/xbrl_financials.parquet": ("xbrl_financials_symbol", "Symbol"),
+            "shareholding/nse_shareholding_summary.parquet": ("nse_shareholding_symbol", "Symbol"),
+            "shareholding/bse_shareholding_history.parquet": ("bse_shareholding", "ScripCode"),
+        }
+        _date_targets = {
+            "indices/all_indices_snapshot.parquet": "all_indices_snapshot",
+            "indices/index_constituents_live.parquet": "live_index_constituents",
+            "deals/short_selling.parquet": "nse_short_selling",
+        }
+        cached_sym_counts: dict[str, dict[str, int]] = {}
+        cached_date_counts: dict[str, dict[str, int]] = {}
+
         for pq_path in sorted(self.cfg.root_dir.rglob("*.parquet")):
             try:
                 df = read_table_safe(pq_path)
                 if not isinstance(df, pd.DataFrame):
-                    raise ValueError("Not a DataFrame")
+                    raise TypeError("Not a DataFrame")
             except Exception as exc:
                 logger.error("[Doctor] Corrupted Parquet file: %s (%s). Deleting for re-fetch.", pq_path, exc)
                 pq_path.unlink(missing_ok=True)
@@ -307,8 +320,13 @@ class LakeDoctor:
                         df = df[~invalid_shp].copy()
                         modified = True
 
+                has_inf = any(
+                    pd.api.types.is_float_dtype(df[col]) and bool(np.isinf(df[col].to_numpy(dtype=float)).any())
+                    for col in df.columns
+                )
                 needs_schema_heal = (
                     modified
+                    or has_inf
                     or any(
                         col in df.columns and not pd.api.types.is_float_dtype(df[col])
                         for col in NUMERIC_FLOAT_COLS
@@ -318,6 +336,18 @@ class LakeDoctor:
                 if needs_schema_heal:
                     logger.info("[Doctor] Healing schema/invariants in %s", pq_path.name)
                     write_parquet_atomic(df, pq_path)
+
+                rel_pq = pq_path.relative_to(self.cfg.root_dir).as_posix()
+                if rel_pq in _sym_targets:
+                    ds_sym, key_col = _sym_targets[rel_pq]
+                    if key_col in df.columns:
+                        cached_sym_counts[ds_sym] = (
+                            df[key_col].dropna().astype(str).str.strip().value_counts().to_dict()
+                        )
+                if rel_pq in _date_targets and "Date" in df.columns:
+                    ds_dt = _date_targets[rel_pq]
+                    iso_s = pd.to_datetime(df["Date"], errors="coerce").dt.strftime("%Y-%m-%d").dropna()
+                    cached_date_counts[ds_dt] = iso_s.value_counts().to_dict()
 
             if df.empty or "Date" not in df.columns:
                 continue
@@ -428,21 +458,7 @@ class LakeDoctor:
                     )
                     stats["watermarks_rebuilt_from_disk"] += len(unrecorded_on_disk)
 
-            for pq_rel, ds_sym, key_col in (
-                ("fundamentals/xbrl_financials.parquet", "xbrl_financials_symbol", "Symbol"),
-                ("shareholding/nse_shareholding_summary.parquet", "nse_shareholding_symbol", "Symbol"),
-                ("shareholding/bse_shareholding_history.parquet", "bse_shareholding", "ScripCode"),
-            ):
-                p_sym = self.cfg.root_dir / pq_rel
-                if not p_sym.exists():
-                    continue
-                try:
-                    sdf = read_table_safe(p_sym)
-                except Exception:
-                    continue
-                if sdf.empty or key_col not in sdf.columns:
-                    continue
-                sym_counts = sdf[key_col].dropna().astype(str).str.strip().value_counts().to_dict()
+            for ds_sym, sym_counts in cached_sym_counts.items():
                 existing_rows = conn.execute(
                     "SELECT partition_key FROM ingestion_log WHERE dataset = ? AND status = 'OK'",
                     (ds_sym,),
@@ -465,48 +481,38 @@ class LakeDoctor:
                     )
                     stats["watermarks_rebuilt_from_disk"] += len(missing_syms)
 
-            for pq_rel, ds_date in (
-                ("indices/all_indices_snapshot.parquet", "all_indices_snapshot"),
-                ("indices/index_constituents_live.parquet", "live_index_constituents"),
-                ("deals/short_selling.parquet", "nse_short_selling"),
-            ):
-                p_dt = self.cfg.root_dir / pq_rel
-                if p_dt.exists():
-                    try:
-                        ddf = read_table_safe(p_dt)
-                        if not ddf.empty and "Date" in ddf.columns:
-                            disk_dates = set(pd.to_datetime(ddf["Date"], errors="coerce").dt.strftime("%Y-%m-%d").dropna().unique())
-                            dt_counts = pd.to_datetime(ddf["Date"], errors="coerce").dt.strftime("%Y-%m-%d").value_counts().to_dict()
+            for ds_date, dt_counts in cached_date_counts.items():
+                disk_dates = set(dt_counts.keys())
+                rows = conn.execute(
+                    "SELECT partition_key FROM ingestion_log WHERE dataset = ? AND status = 'OK'",
+                    (ds_date,),
+                ).fetchall()
+                db_ok_dates = {r[0] for r in rows}
 
-                            rows = conn.execute(
-                                "SELECT partition_key FROM ingestion_log WHERE dataset = ? AND status = 'OK'",
-                                (ds_date,),
-                            ).fetchall()
-                            db_ok_dates = {r[0] for r in rows}
+                missing_on_disk = db_ok_dates - disk_dates
+                if missing_on_disk:
+                    conn.executemany(
+                        "DELETE FROM ingestion_log WHERE dataset = ? AND partition_key = ?",
+                        [(ds_date, k) for k in missing_on_disk],
+                    )
+                    stats["stale_watermarks_reset"] += len(missing_on_disk)
 
-                            missing_on_disk = db_ok_dates - disk_dates
-                            if missing_on_disk:
-                                conn.executemany(
-                                    "DELETE FROM ingestion_log WHERE dataset = ? AND partition_key = ?",
-                                    [(ds_date, k) for k in missing_on_disk],
-                                )
-                                stats["stale_watermarks_reset"] += len(missing_on_disk)
-
-                            unrecorded = disk_dates - db_ok_dates
-                            for k_dt in unrecorded:
-                                if k_dt:
-                                    conn.execute(
-                                        """
-                                        INSERT INTO ingestion_log (dataset, partition_key, status, row_count, updated_at)
-                                        VALUES (?, ?, 'OK', ?, ?)
-                                        ON CONFLICT(dataset, partition_key) DO UPDATE SET
-                                            status = 'OK', row_count = excluded.row_count, updated_at = excluded.updated_at
-                                        """,
-                                        (ds_date, str(k_dt), int(dt_counts[k_dt]), now_str),
-                                    )
-                                    stats["watermarks_rebuilt_from_disk"] += 1
-                    except Exception:
-                        pass
+                unrecorded = [
+                    (ds_date, str(k_dt), int(dt_counts[k_dt]), now_str)
+                    for k_dt in (disk_dates - db_ok_dates)
+                    if k_dt
+                ]
+                if unrecorded:
+                    conn.executemany(
+                        """
+                        INSERT INTO ingestion_log (dataset, partition_key, status, row_count, updated_at)
+                        VALUES (?, ?, 'OK', ?, ?)
+                        ON CONFLICT(dataset, partition_key) DO UPDATE SET
+                            status = 'OK', row_count = excluded.row_count, updated_at = excluded.updated_at
+                        """,
+                        unrecorded,
+                    )
+                    stats["watermarks_rebuilt_from_disk"] += len(unrecorded)
 
         logger.info("[Doctor] Self-healing check complete: %s", stats)
         return stats
@@ -582,13 +588,14 @@ class LakeDoctor:
                     if not jumps.empty:
                         jump_frames.append(jumps)
 
-                    if "Date" in df.columns and "Symbol" in df.columns:
+                    tail_key = "InstrumentId" if (exch == "BSE" and "InstrumentId" in df.columns) else "Symbol"
+                    if "Date" in df.columns and tail_key in df.columns:
                         tail_df = df.copy()
                         tail_df["_dt_sort"] = pd.to_datetime(tail_df["Date"], errors="coerce")
                         prev_year_tail = (
-                            tail_df.dropna(subset=["_dt_sort"])
-                            .sort_values(["Symbol", "_dt_sort"])
-                            .groupby("Symbol", as_index=False)
+                            tail_df.dropna(subset=["_dt_sort", tail_key])
+                            .sort_values([tail_key, "_dt_sort"])
+                            .groupby(tail_key, as_index=False)
                             .tail(1)
                             .drop(columns=["_dt_sort"])
                         )

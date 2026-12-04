@@ -260,12 +260,18 @@ class DealsAndDocumentsScraper:
         url = "https://www.nseindia.com/api/fiidiiTradeReact"
         try:
             resp = await self.http.get(url, headers=NSE_API_HEADERS, prime_nse=True)
-            if resp.status_code != 200 or not isinstance(resp.json(), list):
+            if resp.status_code != 200:
                 return
-            df = pd.DataFrame(resp.json())
-            if df.empty:
+            payload = resp.json()
+            if not isinstance(payload, list) or not payload:
+                return
+            df = pd.DataFrame(payload)
+            if df.empty or "date" not in df.columns:
                 return
             df["Date"] = pd.to_datetime(df["date"], format="%d-%b-%Y", errors="coerce")
+            df = df.dropna(subset=["Date"])
+            if df.empty:
+                return
             for col in ("buyValue", "sellValue", "netValue"):
                 if col in df.columns:
                     df[col] = pd.to_numeric(df[col], errors="coerce")

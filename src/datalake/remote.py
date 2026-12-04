@@ -100,6 +100,7 @@ class RemoteLakeClient:
                 self.con.close()
             except Exception:
                 pass
+            self.con = None
 
     def __enter__(self) -> RemoteLakeClient:
         return self
@@ -1187,6 +1188,13 @@ class RemoteLakeClient:
         self._ensure_httpfs()
         yr = year or pd.Timestamp.now().year
         url = self._resolve_cdn_url(self._asset_url("flows", f"fao_participant_oi_{yr}.parquet"))
+        return self._safe_query(f"SELECT * FROM read_parquet('{url}') ORDER BY Date DESC, \"Client Type\"")
+
+    def participant_volume(self, year: int | None = None) -> pd.DataFrame:
+        """Stream NSE F&O Participant Trading Volume breakdown over HTTPS."""
+        self._ensure_httpfs()
+        yr = year or pd.Timestamp.now().year
+        url = self._resolve_cdn_url(self._asset_url("flows", f"fao_participant_vol_{yr}.parquet"))
         return self._safe_query(f"SELECT * FROM read_parquet('{url}') ORDER BY Date DESC, \"Client Type\"")
 
     def screener(self, sql_filter: str | None = None) -> pd.DataFrame:

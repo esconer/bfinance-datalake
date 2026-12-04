@@ -7,18 +7,18 @@ import hashlib
 import io
 import json
 import logging
+import math
 import os
 import shutil
-import time
 from pathlib import Path
 from typing import Any
+import numpy as np
 import pandas as pd
 
 from datalake.config import now_ist, today_ist
 from datalake.engine import UnifiedLakeEngine
 from datalake.http_client import ARCHIVE_HEADERS, ResilientHTTPClient
 from datalake.storage import read_table_safe, sanitize_for_parquet, write_parquet_atomic
-from datalake.symbols import SymbolRenameResolver
 
 logger = logging.getLogger("datalake.sync")
 
@@ -95,11 +95,28 @@ def build_manifest(data_dir: Path) -> dict:
                 None,
             )
             if date_col is not None and pf.num_row_groups > 0:
-                d_df = pd.read_parquet(pq, columns=[date_col])
-                if not d_df.empty:
-                    max_ts = pd.to_datetime(d_df[date_col], format="mixed", errors="coerce").max()
-                    if pd.notna(max_ts):
-                        max_dt_str = max_ts.strftime("%Y-%m-%d")
+                # Fast path: O(row_groups) max via PyArrow Parquet statistics on temporal columns
+                col_idx = pf.schema_arrow.get_field_index(date_col)
+                field_type = pf.schema_arrow.field(col_idx).type if col_idx >= 0 else None
+                import pyarrow as pa
+                if field_type is not None and (
+                    pa.types.is_timestamp(field_type) or pa.types.is_date(field_type)
+                ):
+                    stat_maxes = []
+                    for rg_i in range(pf.num_row_groups):
+                        col_meta = pf.metadata.row_group(rg_i).column(col_idx)
+                        if col_meta.is_stats_set and col_meta.statistics.has_min_max and col_meta.statistics.max is not None:
+                            stat_maxes.append(col_meta.statistics.max)
+                    if stat_maxes:
+                        max_ts = pd.to_datetime(max(stat_maxes), errors="coerce")
+                        if pd.notna(max_ts):
+                            max_dt_str = max_ts.strftime("%Y-%m-%d")
+                if max_dt_str is None:
+                    d_df = pd.read_parquet(pq, columns=[date_col])
+                    if not d_df.empty:
+                        max_ts = pd.to_datetime(d_df[date_col], format="mixed", errors="coerce").max()
+                        if pd.notna(max_ts):
+                            max_dt_str = max_ts.strftime("%Y-%m-%d")
         except Exception:
             pass
         entry = {
@@ -138,21 +155,25 @@ def build_unified_security_master(data_dir: Path) -> Path | None:
     """
     eng = UnifiedLakeEngine(data_dir)
     try:
-        eng._ensure_crosswalk(use_unified_cache=False)
-    except TypeError as exc:
-        # Legacy/test engines expose _ensure_crosswalk() without the cache-bypass flag.
-        if "use_unified_cache" not in str(exc):
-            raise
-        eng._ensure_crosswalk()
+        try:
+            eng._ensure_crosswalk(use_unified_cache=False)
+        except TypeError as exc:
+            # Legacy/test engines expose _ensure_crosswalk() without the cache-bypass flag.
+            if "use_unified_cache" not in str(exc):
+                raise
+            eng._ensure_crosswalk()
 
-    seen: set[tuple[str | None, str | None, str | None]] = set()
-    identities = []
-    for ident in list(eng._by_symbol.values()) + list(eng._by_bse.values()):
-        key = (ident.symbol, ident.bse_code, ident.isin)
-        if key in seen:
-            continue
-        seen.add(key)
-        identities.append(ident)
+        seen: set[tuple[str | None, str | None, str | None]] = set()
+        identities = []
+        for ident in list(eng._by_symbol.values()) + list(eng._by_bse.values()):
+            key = (ident.symbol, ident.bse_code, ident.isin)
+            if key in seen:
+                continue
+            seen.add(key)
+            identities.append(ident)
+    finally:
+        if hasattr(eng, "close"):
+            eng.close()
 
     if not identities:
         return None
@@ -238,8 +259,16 @@ def build_compacted_equity_bundles(
         if not frames:
             continue
 
-        combined = pd.concat(frames, ignore_index=True)
+        combined = sanitize_for_parquet(pd.concat(frames, ignore_index=True))
         del frames
+        if "Date" in combined.columns:
+            combined["Date"] = pd.to_datetime(combined["Date"], format="mixed", errors="coerce")
+            combined = combined.dropna(subset=["Date"])
+        id_col = "InstrumentId" if "InstrumentId" in combined.columns else ("Symbol" if "Symbol" in combined.columns else None)
+        if id_col is not None:
+            dedup_cols = [c for c in ("Date", "Exchange", id_col, "Series") if c in combined.columns]
+            if dedup_cols:
+                combined = combined.drop_duplicates(subset=dedup_cols, keep="last")
         sort_cols = ["Symbol", "Date"] if exch == "nse" else ["InstrumentId", "Date"]
         valid_sort = [c for c in sort_cols if c in combined.columns]
         if valid_sort:
@@ -423,12 +452,22 @@ def build_company_dossier_pack(
     if not by_sym:
         return {}
 
+    def _clean_json_val(v: Any) -> Any:
+        if isinstance(v, float) and not math.isfinite(v):
+            return None
+        if isinstance(v, dict):
+            return {k: _clean_json_val(val) for k, val in v.items()}
+        if isinstance(v, list):
+            return [_clean_json_val(item) for item in v]
+        return v
+
     offsets: dict[str, list[int]] = {}
     cursor = 0
     pack_path = staging_dir / "by_ticker__nse_dossier.pack"
     with pack_path.open("wb") as f:
         for sym in sorted(by_sym.keys()):
-            raw_json = json.dumps(by_sym[sym], separators=(",", ":"), default=str).encode("utf-8")
+            cleaned_payload = _clean_json_val(by_sym[sym])
+            raw_json = json.dumps(cleaned_payload, separators=(",", ":"), default=str, allow_nan=False).encode("utf-8")
             compressed = zlib.compress(raw_json, level=6)
             f.write(compressed)
             offsets[sym] = [cursor, len(compressed)]
@@ -447,6 +486,9 @@ def build_market_screener_snapshot(data_dir: Path, staging_dir: Path) -> dict | 
     except Exception as exc:
         logger.debug("[Screener Snapshot] Note: %s", exc)
         return None
+    finally:
+        if hasattr(eng, "close"):
+            eng.close()
 
     if df.empty:
         return None
@@ -482,9 +524,12 @@ def build_fo_option_chain_snapshot(data_dir: Path, staging_dir: Path) -> dict | 
         df = read_table_safe(p)
         if df.empty or "Date" not in df.columns:
             return None
-        max_dt = df["Date"].max()
+        dt_s = pd.to_datetime(df["Date"], format="mixed", dayfirst=True, errors="coerce")
+        max_dt = dt_s.max()
+        if pd.isna(max_dt):
+            return None
         sort_cols = [c for c in ("Symbol", "ExpiryDate", "StrikePrice", "OptionType") if c in df.columns]
-        latest_df = df[df["Date"] == max_dt]
+        latest_df = df[dt_s == max_dt]
         if sort_cols:
             latest_df = latest_df.sort_values(sort_cols)
         latest_df = latest_df.reset_index(drop=True)
@@ -533,9 +578,12 @@ def _compute_curr_year_carry_factors(
         if clean_grp.empty:
             continue
         first_row = clean_grp.iloc[0].copy()
-        anchor_price = float(first_row.get("PrevClose") or first_row.get("Open") or first_row["Close"] or 100.0)
-        if pd.isna(anchor_price) or anchor_price <= 0:
-            anchor_price = float(first_row["Close"] or 100.0)
+        anchor_price = 100.0
+        for cand_col in ("PrevClose", "Open", "Close"):
+            cand_val = pd.to_numeric(first_row.get(cand_col), errors="coerce")
+            if pd.notna(cand_val) and math.isfinite(float(cand_val)) and float(cand_val) > 0.0:
+                anchor_price = float(cand_val)
+                break
         anchor = first_row.copy()
         anchor["Date"] = pd.Timestamp(year=pd.to_datetime(first_row["Date"]).year - 1, month=12, day=31)
         anchor["Close"] = anchor_price
@@ -545,10 +593,13 @@ def _compute_curr_year_carry_factors(
 
         test_df = pd.concat([pd.DataFrame([anchor]), clean_grp], ignore_index=True)
         adj_df = adjuster.apply_adjustments(test_df, str(sym), exchange=exch, auto_adjust=False, include_future_splits=True)
-        p_factor = round(float(adj_df["Adj Close"].iloc[0]) / anchor_price, 8)
-        splits = adj_df["Stock Splits"].iloc[1:].replace(0.0, 1.0).to_numpy(dtype=float)
-        s_factor = round(1.0 / float(splits.prod()), 8) if len(splits) > 0 else 1.0
-        if p_factor != 1.0 or s_factor != 1.0:
+        adj_val = float(adj_df["Adj Close"].iloc[0])
+        p_factor = round(adj_val / anchor_price, 8) if (math.isfinite(adj_val) and anchor_price > 0.0) else 1.0
+        raw_splits = adj_df["Stock Splits"].iloc[1:].replace(0.0, 1.0).to_numpy(dtype=float)
+        valid_splits = raw_splits[np.isfinite(raw_splits) & (raw_splits > 0.0)]
+        split_prod = float(np.prod(valid_splits)) if len(valid_splits) > 0 else 1.0
+        s_factor = round(1.0 / split_prod, 8) if (math.isfinite(split_prod) and split_prod > 0.0) else 1.0
+        if (math.isfinite(p_factor) and p_factor != 1.0) or (math.isfinite(s_factor) and s_factor != 1.0):
             carry[str(sym)] = (p_factor, s_factor)
     return carry
 
@@ -776,7 +827,12 @@ def prepare_release_staging(
             except Exception:
                 remote_sizes = None
 
-    UnifiedLakeEngine(data_dir).optimize_layout()
+    _opt_eng = UnifiedLakeEngine(data_dir)
+    try:
+        _opt_eng.optimize_layout()
+    finally:
+        if hasattr(_opt_eng, "close"):
+            _opt_eng.close()
 
     try:
         from datalake.config import LakeConfig
@@ -1032,7 +1088,7 @@ async def pull_from_github_release(
                                 if attempt == 4:
                                     raise
                                 gc.collect()
-                                time.sleep(0.1 * (attempt + 1))
+                                await asyncio.sleep(0.1 * (attempt + 1))
                         
                         downloaded += 1
                         logger.info("[Lake Pull] Synced %s (%d KB)", rel_path, sz // 1024)

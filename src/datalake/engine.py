@@ -11,7 +11,6 @@ import pandas as pd
 
 from datalake.adjuster import OHLCVAdjuster
 from datalake.storage import HAS_PARQUET, read_table_safe, write_parquet_atomic
-from datalake.symbols import SymbolRenameResolver
 
 try:
     import duckdb
@@ -82,6 +81,23 @@ class UnifiedLakeEngine:
                 old_duck.close()
             except Exception:
                 pass
+
+    def close(self) -> None:
+        """Close any open DuckDB in-memory connection held by this engine."""
+        with self._lock:
+            old_duck = self._duck
+            self._duck = None
+        if old_duck is not None:
+            try:
+                old_duck.close()
+            except Exception:
+                pass
+
+    def __enter__(self) -> UnifiedLakeEngine:
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
 
     def health(self) -> dict[str, Any]:
         """Return local lake watermarks, contract version, file counts, and disk usage."""
@@ -181,7 +197,6 @@ class UnifiedLakeEngine:
             except Exception:
                 pass
 
-        nse_path = self.root / "universe" / "nse_equity_master.parquet"
         bse_path = self.root / "universe" / "bse_scrip_master.parquet"
         pit_path = self.root / "universe" / "nifty_constituents_pit.parquet"
 
@@ -670,7 +685,17 @@ class UnifiedLakeEngine:
         if not frames:
             return pd.DataFrame()
 
-        comb = pd.concat(frames, ignore_index=True)
+        if len(frames) == 1:
+            comb = frames[0].reset_index(drop=True)
+        else:
+            # Exclude all-NA columns from individual frames before concat to avoid pandas FutureWarning
+            all_cols = list(dict.fromkeys(c for f in frames for c in f.columns))
+            cleaned = [f.dropna(axis=1, how="all") for f in frames]
+            cleaned = [f for f in cleaned if not f.empty]
+            comb = pd.concat(cleaned, ignore_index=True) if cleaned else pd.DataFrame(columns=all_cols)
+            for c in all_cols:
+                if c not in comb.columns:
+                    comb[c] = pd.NA
         if "QuarterEnd" in comb.columns:
             norm_q = pd.to_datetime(comb["QuarterEnd"], format="mixed", errors="coerce").dt.to_period("Q").dt.end_time.dt.date
             comb["QuarterEnd"] = norm_q

@@ -487,11 +487,13 @@ class ResilientHTTPClient:
                         if r1.status_code == 200 or r2.status_code == 200:
                             self._nse_primed = True
                     elif self.client is not None:
-                        r1 = await self.client.get("https://www.nseindia.com", headers=warmup_hdrs)
+                        r1 = await self.client.get("https://www.nseindia.com", headers=warmup_hdrs, timeout=25.0)
                         await asyncio.sleep(1.2)
                         chain_hdrs = dict(warmup_hdrs)
                         chain_hdrs["Referer"] = "https://www.nseindia.com/"
-                        r2 = await self.client.get("https://www.nseindia.com/option-chain", headers=chain_hdrs)
+                        r2 = await self.client.get(
+                            "https://www.nseindia.com/option-chain", headers=chain_hdrs, timeout=25.0
+                        )
                         await asyncio.sleep(0.8)
                         if r1.status_code == 200 or r2.status_code == 200:
                             self._nse_primed = True
@@ -521,7 +523,7 @@ class ResilientHTTPClient:
                     if self.curl_session is not None:
                         r = await self.curl_session.get(url, headers=prime_headers, timeout=30.0)
                     elif self.client is not None:
-                        r = await self.client.get(url, headers=prime_headers)
+                        r = await self.client.get(url, headers=prime_headers, timeout=30.0)
                     else:
                         return
                     if r.status_code == 200:

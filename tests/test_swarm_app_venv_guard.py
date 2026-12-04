@@ -58,7 +58,10 @@ def test_app_test_only_runs_successfully_offline():
     fails with the numpy C-extension ImportError, catching the regression.
     """
     env = os.environ.copy()
-    env["PYTHONPATH"] = os.pathsep.join([str(ROOT_DIR / "src"), str(ROOT_DIR / "tests")])
+    py_parts = [str(ROOT_DIR / "src"), str(ROOT_DIR / "tests")]
+    if env.get("PYTHONPATH"):
+        py_parts.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(py_parts)
 
     proc = subprocess.run(
         [sys.executable, str(APP_PATH), "--test-only"],

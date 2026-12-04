@@ -3,7 +3,6 @@ from __future__ import annotations
 import io
 import logging
 import re
-from datetime import date
 import pandas as pd
 
 from datalake.config import LakeConfig, today_ist

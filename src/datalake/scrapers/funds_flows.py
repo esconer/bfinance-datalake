@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
+import math
 import re
 from datetime import date, timedelta
 
@@ -239,7 +240,7 @@ class FundsAndFlowsScraper:
                 nav = float(nav_s)
             except ValueError:
                 continue
-            if nav <= 0.0 or not dt_s or not code.isdigit():
+            if not math.isfinite(nav) or nav <= 0.0 or not dt_s or not code.isdigit():
                 continue
             rows.append({
                 "SchemeCode": int(code),

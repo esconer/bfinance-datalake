@@ -533,7 +533,9 @@ class XBRLScraper:
 
             sem = asyncio.Semaphore(4)
 
-            async def _process_fin_item(item: dict) -> list[dict]:
+            async def _process_fin_item(
+                item: dict, _sem: asyncio.Semaphore = sem, _period: str = period
+            ) -> list[dict]:
                 nonlocal already_completed_filings
                 filing_dt = (
                     item.get("filingDate")
@@ -545,7 +547,7 @@ class XBRLScraper:
                 if _is_valid_xbrl_url(xbrl_url):
                     filing_key = f"{sym}:{xbrl_url.split('/')[-1]}"
                     if not self.state.is_completed("xbrl_financials", filing_key):
-                        async with sem:
+                        async with _sem:
                             try:
                                 xml_resp = await self.http.get(xbrl_url, headers=ARCHIVE_HEADERS, prime_nse=True, timeout=15.0)
                                 if xml_resp.status_code == 200 and b"<" in xml_resp.content[:200]:
@@ -564,7 +566,7 @@ class XBRLScraper:
                         return []
 
                 # JSON Fallback when `xbrl` is `.../corporate/xbrl/-` or XML download unavailable
-                fb_row = self._extract_json_financial_row(item, sym, period, filing_date=filing_dt)
+                fb_row = self._extract_json_financial_row(item, sym, _period, filing_date=filing_dt)
                 return [fb_row] if fb_row is not None else []
 
             batches = await asyncio.gather(*[_process_fin_item(it) for it in filings])

@@ -137,9 +137,15 @@ class OHLCVAdjuster:
             if include_future_splits:
                 future_splits = actions[(actions["ExDate"] > max_dt) & (actions["ShareMultiplier"] != 1.0)]
                 if not future_splits.empty:
-                    post_window_split_factor = 1.0 / float(future_splits["ShareMultiplier"].prod())
+                    valid_mult = future_splits["ShareMultiplier"].to_numpy(dtype=float)
+                    valid_mult = valid_mult[np.isfinite(valid_mult) & (valid_mult > 0.0)]
+                    if len(valid_mult) > 0:
+                        prod_val = float(np.prod(valid_mult))
+                        if np.isfinite(prod_val) and prod_val > 0.0:
+                            post_window_split_factor = 1.0 / prod_val
 
-        split_mult = out["Stock Splits"].replace(0.0, 1.0).to_numpy(dtype=float)
+        raw_split = out["Stock Splits"].replace(0.0, 1.0).to_numpy(dtype=float)
+        split_mult = np.where(np.isfinite(raw_split) & (raw_split > 0.0), raw_split, 1.0)
         rev_cum_splits = np.cumprod(split_mult[::-1])[::-1]
         cum_split_factor = np.ones(len(out), dtype=float)
         if len(out) > 1:

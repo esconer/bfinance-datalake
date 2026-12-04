@@ -2,27 +2,30 @@ from __future__ import annotations
 
 import gc
 import io
+import math
 import os
 import time
 import uuid
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 
-def _has_parquet_engine() -> bool:
+def _detect_parquet_engine() -> str | None:
     try:
         import pyarrow  # noqa: F401
-        return True
+        return "pyarrow"
     except ImportError:
         try:
             import fastparquet  # noqa: F401
-            return True
+            return "fastparquet"
         except ImportError:
-            return False
+            return None
 
 
-HAS_PARQUET = _has_parquet_engine()
+_PARQUET_ENGINE = _detect_parquet_engine()
+HAS_PARQUET = _PARQUET_ENGINE is not None
 
 
 NUMERIC_FLOAT_COLS: frozenset[str] = frozenset({
@@ -109,7 +112,7 @@ def _is_numeric_col(col_name: str) -> bool:
 def _clean_object_value(v: object) -> str | None:
     if v is None or v is pd.NA:
         return None
-    if isinstance(v, float) and (v != v):
+    if isinstance(v, float) and math.isnan(v):
         return None
     if isinstance(v, (bytes, bytearray)):
         return v.decode("utf-8", errors="replace")
@@ -128,18 +131,19 @@ def _coerce_numeric_series(s: pd.Series, default_val: float | None = None) -> pd
             if isinstance(v, (bytes, bytearray))
             else (
                 None
-                if (v is None or v is pd.NA or (isinstance(v, float) and v != v))
+                if (v is None or v is pd.NA or (isinstance(v, float) and math.isnan(v)))
                 else (v.replace(",", "").strip() if isinstance(v, str) else v)
             )
         )
     res = pd.to_numeric(s, errors="coerce").astype("float64")
+    res = res.replace([np.inf, -np.inf], np.nan)
     if default_val is not None:
         res = res.fillna(default_val).astype("float64")
     return res
 
 
 def sanitize_for_parquet(df: pd.DataFrame) -> pd.DataFrame:
-    """Ensure numeric action columns are float64 and object columns never mix bytes/numbers/strings when PyArrow serializes to Parquet."""
+    """Ensure numeric action columns are float64, scrub +/-Inf to NaN, and normalize object columns for Parquet serialization."""
     out = df.copy()
     if out.columns.duplicated().any():
         out = out.loc[:, ~out.columns.duplicated()].copy()
@@ -148,6 +152,8 @@ def sanitize_for_parquet(df: pd.DataFrame) -> pd.DataFrame:
         if _is_numeric_col(str(col)):
             default_v = 1.0 if col == "ShareMultiplier" else None
             out[col] = _coerce_numeric_series(out[col], default_val=default_v)
+        elif pd.api.types.is_float_dtype(out[col]):
+            out[col] = out[col].replace([np.inf, -np.inf], np.nan)
         elif pd.api.types.is_object_dtype(out[col]):
             out[col] = out[col].map(_clean_object_value)
     return out
@@ -180,14 +186,23 @@ def write_parquet_atomic(
     clean_df = df if already_sanitized else sanitize_for_parquet(df)
     tmp_path = target_path.with_name(f"{target_path.stem}.{uuid.uuid4().hex[:8]}.tmp")
     try:
-        if HAS_PARQUET:
+        if _PARQUET_ENGINE == "pyarrow":
             clean_df.to_parquet(
                 tmp_path,
+                engine="pyarrow",
                 compression="zstd",
                 index=False,
                 row_group_size=row_group_size,
                 write_page_index=True,
                 data_page_size=64 * 1024,
+            )
+        elif _PARQUET_ENGINE == "fastparquet":
+            clean_df.to_parquet(
+                tmp_path,
+                engine="fastparquet",
+                compression="zstd",
+                index=False,
+                row_group_offsets=row_group_size,
             )
         else:
             clean_df.to_pickle(tmp_path)
