@@ -1286,35 +1286,65 @@ class RemoteLakeClient:
     def financials(
         self,
         symbol: str,
-        period_type: str = "Quarterly",
+        period_type: str | None = "Quarterly",
         use_pack: bool | None = None,
         consolidated: bool = True,
+        as_of: str | date | None = None,
     ) -> pd.DataFrame:
-        """Stream a company's Ind-AS XBRL Financials over HTTPS."""
+        """Stream a company's Ind-AS XBRL Financials over HTTPS (with PIT `as_of` and `consolidated` dedup)."""
         should_use_pack = self.use_pack if use_pack is None else use_pack
+        df: pd.DataFrame | None = None
         if should_use_pack:
             dos = self.dossier(symbol)
             if "financials" in dos:
-                df = dos["financials"]
-                if not df.empty and "PeriodType" in df.columns:
-                    df = df[df["PeriodType"].astype(str).str.lower() == period_type.lower()].reset_index(drop=True)
-                return self._dedup_and_sort_financials(df, consolidated=consolidated)
-            if self._load_ticker_index() is not None:
+                df = dos["financials"].copy()
+            elif self._load_ticker_index() is not None:
                 return pd.DataFrame()
-        self._ensure_httpfs()
-        url = self._resolve_cdn_url(self._asset_url("fundamentals", "xbrl_financials.parquet"))
-        if not url:
-            return pd.DataFrame()
-        aliases = self._all_aliases_for_symbol(symbol, "NSE")
-        ph = ", ".join(["?"] * len(aliases))
-        df = self._safe_query(
-            f"""
-            SELECT * FROM read_parquet('{url}')
-            WHERE Symbol IN ({ph}) AND PeriodType = ?
-            ORDER BY COALESCE(TRY_CAST(PeriodEnd AS DATE), CAST(TRY_STRPTIME(CAST(PeriodEnd AS VARCHAR), '%d-%m-%Y') AS DATE)) ASC, PeriodEnd ASC
-            """,
-            [*aliases, period_type],
-        )
+        if df is None:
+            self._ensure_httpfs()
+            url = self._resolve_cdn_url(self._asset_url("fundamentals", "xbrl_financials.parquet"))
+            if not url:
+                return pd.DataFrame()
+            aliases = self._all_aliases_for_symbol(symbol, "NSE")
+            ph = ", ".join(["?"] * len(aliases))
+            if period_type:
+                df = self._safe_query(
+                    f"""
+                    SELECT * FROM read_parquet('{url}')
+                    WHERE Symbol IN ({ph}) AND LOWER(CAST(PeriodType AS VARCHAR)) = ?
+                    ORDER BY COALESCE(TRY_CAST(PeriodEnd AS DATE), CAST(TRY_STRPTIME(CAST(PeriodEnd AS VARCHAR), '%d-%m-%Y') AS DATE)) ASC, PeriodEnd ASC
+                    """,
+                    [*aliases, period_type.lower()],
+                )
+            else:
+                df = self._safe_query(
+                    f"""
+                    SELECT * FROM read_parquet('{url}')
+                    WHERE Symbol IN ({ph})
+                    ORDER BY COALESCE(TRY_CAST(PeriodEnd AS DATE), CAST(TRY_STRPTIME(CAST(PeriodEnd AS VARCHAR), '%d-%m-%Y') AS DATE)) ASC, PeriodEnd ASC
+                    """,
+                    aliases,
+                )
+        if df.empty:
+            return df
+        if period_type and "PeriodType" in df.columns:
+            df = df[df["PeriodType"].astype(str).str.lower() == period_type.lower()].copy()
+            if df.empty:
+                return df.reset_index(drop=True)
+        if as_of is not None:
+            as_of_ts = pd.Timestamp(as_of)
+            if "FilingDate" in df.columns:
+                f_iso = pd.to_datetime(df["FilingDate"], format="ISO8601", errors="coerce")
+                f_mix = pd.to_datetime(df["FilingDate"], format="mixed", dayfirst=True, errors="coerce")
+                f_dt = f_iso.fillna(f_mix)
+                df = df[f_dt.notna() & (f_dt <= as_of_ts)].copy()
+            elif "PeriodEnd" in df.columns:
+                pe_iso = pd.to_datetime(df["PeriodEnd"], format="ISO8601", errors="coerce")
+                pe_mix = pd.to_datetime(df["PeriodEnd"], format="mixed", dayfirst=True, errors="coerce")
+                pe_dt = pe_iso.fillna(pe_mix)
+                df = df[pe_dt.notna() & (pe_dt <= as_of_ts)].copy()
+            if df.empty:
+                return df.reset_index(drop=True)
         return self._dedup_and_sort_financials(df, consolidated=consolidated)
 
     fundamentals = financials
@@ -1783,9 +1813,33 @@ class RemoteLakeClient:
             if e_dt is not None:
                 df = df[df["Date"] <= e_dt]
             sort_cols = [c for c in ("Date", "category") if c in df.columns]
-            ascending = [False, True][:len(sort_cols)]
-            df = df.sort_values(sort_cols, ascending=ascending).reset_index(drop=True)
+            df = df.sort_values(sort_cols, ascending=True).reset_index(drop=True)
         return df
+
+    def fpi_monthly_flows(
+        self,
+        start: str | date | None = None,
+        end: str | date | None = None,
+    ) -> pd.DataFrame:
+        """Stream NSDL calendar-year monthly FPI net flows (`flows__fpi_monthly_flows.parquet`) over HTTPS."""
+        s_dt = _to_naive_timestamp(start) if start is not None else None
+        e_dt = _to_naive_timestamp(end) if end is not None else None
+        if s_dt is not None and e_dt is not None and s_dt > e_dt:
+            return pd.DataFrame()
+        self._ensure_httpfs()
+        url = self._resolve_cdn_url(self._asset_url("flows", "fpi_monthly_flows.parquet"))
+        if not url:
+            return pd.DataFrame()
+        df = self._safe_query(f"SELECT * FROM read_parquet('{url}')")
+        if df.empty or "Date" not in df.columns:
+            return df
+        df["Date"] = pd.to_datetime(df["Date"], format="mixed", errors="coerce").dt.normalize()
+        df = df.dropna(subset=["Date"])
+        if s_dt is not None:
+            df = df[df["Date"] >= s_dt]
+        if e_dt is not None:
+            df = df[df["Date"] <= e_dt]
+        return df.sort_values("Date").reset_index(drop=True)
 
     def _participant_flow(
         self,
@@ -1815,20 +1869,20 @@ class RemoteLakeClient:
         url_sql = ", ".join(f"'{u}'" for u in urls)
         if client_type:
             df = self._safe_query(
-                f'SELECT * FROM read_parquet([{url_sql}], union_by_name=true) WHERE UPPER(TRIM("Client Type")) = ? ORDER BY Date DESC, "Client Type"',
+                f'SELECT * FROM read_parquet([{url_sql}], union_by_name=true) WHERE UPPER(TRIM("Client Type")) = ? ORDER BY Date ASC, "Client Type" ASC',
                 [client_type.strip().upper()],
             )
         else:
-            df = self._safe_query(f'SELECT * FROM read_parquet([{url_sql}], union_by_name=true) ORDER BY Date DESC, "Client Type"')
+            df = self._safe_query(f'SELECT * FROM read_parquet([{url_sql}], union_by_name=true) ORDER BY Date ASC, "Client Type" ASC')
         df = _sanitize_participant_df(df)
-        if not df.empty and "Date" in df.columns and (s_dt is not None or e_dt is not None):
-            dts = pd.to_datetime(df["Date"]).dt.normalize()
-            mask = pd.Series(True, index=df.index)
+        if not df.empty and "Date" in df.columns:
+            df["Date"] = pd.to_datetime(df["Date"], format="mixed", errors="coerce").dt.normalize()
             if s_dt is not None:
-                mask &= dts >= s_dt
+                df = df[df["Date"] >= s_dt]
             if e_dt is not None:
-                mask &= dts <= e_dt
-            df = df[mask].reset_index(drop=True)
+                df = df[df["Date"] <= e_dt]
+            sort_cols = [c for c in ("Date", "Client Type") if c in df.columns]
+            df = df.sort_values(sort_cols, ascending=True).reset_index(drop=True)
         return df
 
     def participant_oi(

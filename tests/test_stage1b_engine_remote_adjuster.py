@@ -192,7 +192,7 @@ def test_remote_fii_dii_normalizes_date_1_and_sorts_chronologically():
             res = client.fii_dii_flows()
             assert "Date" in res.columns
             assert "Date_1" not in res.columns
-            assert list(res["Date"].dt.strftime("%Y-%m-%d")) == ["2026-12-03", "2026-10-30"]
+            assert list(res["Date"].dt.strftime("%Y-%m-%d")) == ["2026-10-30", "2026-12-03"]
 
             clipped = client.fii_dii_flows(start="2026-11-01", end="2026-12-31")
             assert len(clipped) == 1

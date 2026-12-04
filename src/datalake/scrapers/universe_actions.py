@@ -461,6 +461,14 @@ class UniverseAndActionsScraper:
                         dedup_cols=["Symbol", "MeetingDate", "Purpose"],
                         sort_cols=["Symbol", "MeetingDate"],
                     )
+                    self.state.record(
+                        "upcoming_board_meetings",
+                        today_ist().isoformat(),
+                        "OK",
+                        len(bm_df),
+                        resp.content,
+                        bm_url,
+                    )
         except Exception as exc:
             logger.debug("[Board Meetings] %s", exc)
 
@@ -488,6 +496,15 @@ class UniverseAndActionsScraper:
                     "Symbol": syms,
                 })
                 write_parquet_atomic(ban_df, self.cfg.root_dir / "derivatives" / "fo_ban_list.parquet")
+                if not ban_df.empty:
+                    self.state.record(
+                        "fo_ban_list",
+                        pd.Timestamp(ban_date).strftime("%Y-%m-%d"),
+                        "OK",
+                        len(ban_df),
+                        b_resp.content,
+                        ban_url,
+                    )
         except Exception as exc:
             logger.debug("[FO Ban List] %s", exc)
 

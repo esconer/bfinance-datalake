@@ -40,17 +40,20 @@ PARTICIPANT_NUM_COLS = [
     "Total Short Contracts",
 ]
 
-ALL_18_CATEGORIES = {
+ALL_22_CATEGORIES = {
     "equities_nse",
     "equities_bse",
     "fo_nse",
     "fo_bse",
+    "fo_ban_list",
     "indices_30y",
     "indices_daily",
     "amfi_nav",
+    "amfi_monthly_aum",
     "participant_oi",
     "participant_vol",
     "cash_fii_dii",
+    "fpi_monthly_flows",
     "bulk_block_deals",
     "insider_pit",
     "short_selling",
@@ -58,7 +61,8 @@ ALL_18_CATEGORIES = {
     "shareholding",
     "corporate_actions",
     "universe_masters",
-    "macro",
+    "macro_fx",
+    "macro_rates",
 }
 
 
@@ -111,6 +115,10 @@ def _seed_healthy_lake_for_year(root: Path, yr: int, recent_dt: date) -> None:
     )
     write_parquet_atomic(fo_df, root / "derivatives" / f"nse_fo_{yr}.parquet")
     write_parquet_atomic(fo_df.assign(Exchange="BSE"), root / "derivatives" / f"bse_fo_{yr}.parquet")
+    write_parquet_atomic(
+        pd.DataFrame({"Date": [dt_ts], "Symbol": ["SAIL"]}),
+        root / "derivatives" / "fo_ban_list.parquet",
+    )
 
     idx_df = pd.DataFrame({"Date": [dt_ts], "IndexName": ["NIFTY 50"], "Close": [24000.0]})
     write_parquet_atomic(idx_df, root / "indices" / "nifty_30y_ohlc_tri_pe.parquet")
@@ -120,6 +128,10 @@ def _seed_healthy_lake_for_year(root: Path, yr: int, recent_dt: date) -> None:
         pd.DataFrame({"Date": [dt_ts], "SchemeCode": ["100001"], "NAV": [123.45]}),
         root / "mutual_funds" / f"amfi_nav_{yr}.parquet",
     )
+    write_parquet_atomic(
+        pd.DataFrame({"Date": [dt_ts], "Category": ["Equity"], "NetAUM_Cr": [2500000.0]}),
+        root / "mutual_funds" / "amfi_monthly_aum.parquet",
+    )
 
     p_df = _make_participant_df(recent_dt.isoformat(), as_strings=False)
     write_parquet_atomic(p_df, root / "flows" / f"fao_participant_oi_{yr}.parquet")
@@ -127,6 +139,10 @@ def _seed_healthy_lake_for_year(root: Path, yr: int, recent_dt: date) -> None:
     write_parquet_atomic(
         pd.DataFrame({"Date": [dt_ts], "Category": ["FII"], "buyValue": [100.0], "sellValue": [80.0], "netValue": [20.0]}),
         root / "flows" / "cash_fii_dii_flows.parquet",
+    )
+    write_parquet_atomic(
+        pd.DataFrame({"Date": [dt_ts], "Equity_Cr": [1200.0], "Debt_Cr": [300.0], "Total_Cr": [1500.0]}),
+        root / "flows" / "fpi_monthly_flows.parquet",
     )
 
     write_parquet_atomic(
@@ -166,6 +182,10 @@ def _seed_healthy_lake_for_year(root: Path, yr: int, recent_dt: date) -> None:
     write_parquet_atomic(
         pd.DataFrame({"Date": [dt_ts], "USDINR": [84.5], "EURINR": [91.2], "GBPINR": [108.1], "JPYINR": [0.56]}),
         root / "macro" / "fx_rates_inr.parquet",
+    )
+    write_parquet_atomic(
+        pd.DataFrame({"Date": [dt_ts], "RBIRepo_Pct": [6.5], "GSec10Y_Pct": [6.8]}),
+        root / "macro" / "india_macro_rates.parquet",
     )
 
 
@@ -249,16 +269,16 @@ class TestParticipantSchemaHealing:
 
 
 class TestCompletenessAudit:
-    def test_empty_lake_reports_all_18_categories_missing(self, tmp_path: Path) -> None:
+    def test_empty_lake_reports_all_22_categories_missing(self, tmp_path: Path) -> None:
         cfg = LakeConfig(root_dir=tmp_path)
         cfg.ensure_dirs()
         report = LakeDoctor(cfg).audit_completeness(start_year=2000, end_year=2026)
 
-        assert set(report["datasets"].keys()) == ALL_18_CATEGORIES
-        assert report["summary"]["total_datasets"] == 18
-        assert report["summary"]["missing"] == 18
+        assert set(report["datasets"].keys()) == ALL_22_CATEGORIES
+        assert report["summary"]["total_datasets"] == 22
+        assert report["summary"]["missing"] == 22
         assert report["summary"]["healthy"] == 0
-        assert report["summary"]["p0_issue_count"] >= 18
+        assert report["summary"]["p0_issue_count"] >= 22
 
         # Verify inception-aware missing_years:
         # equities_nse starts 2000 -> 27 years (2000..2026)
@@ -284,7 +304,7 @@ class TestCompletenessAudit:
 
         doc = LakeDoctor(cfg)
         rep = doc.audit_completeness(start_year=yr, end_year=yr)
-        assert rep["summary"]["healthy"] == 18, f"Unexpected issues: {rep['p0_issues']}"
+        assert rep["summary"]["healthy"] == 22, f"Unexpected issues: {rep['p0_issues']}"
         assert rep["summary"]["degraded"] == 0
         assert rep["summary"]["missing"] == 0
         assert rep["summary"]["p0_issue_count"] == 0
@@ -327,7 +347,7 @@ class TestCliUpgrades:
             cli_main(["--data-dir", str(tmp_path / "empty"), "audit", "--start-year", "2000", "--strict", "--json"])
         assert exc.value.code == 1
         payload = json.loads(capsys.readouterr().out)
-        assert set(payload["datasets"].keys()) == ALL_18_CATEGORIES
+        assert set(payload["datasets"].keys()) == ALL_22_CATEGORIES
         assert payload["summary"]["p0_issue_count"] > 0
 
         # Healthy lake -> --strict exits 0
@@ -336,7 +356,7 @@ class TestCliUpgrades:
         _seed_healthy_lake_for_year(healthy_dir, yr, recent_dt)
         cli_main(["--data-dir", str(healthy_dir), "audit", "--start-year", str(yr), "--end-year", str(yr), "--strict"])
         out = capsys.readouterr().out
-        assert "18 healthy" in out
+        assert "22 healthy" in out
 
     def test_cli_backfill_and_seed_cloud_defaults_and_datasets_validation(self, tmp_path: Path) -> None:
         # backfill --start defaults to 2000-01-01

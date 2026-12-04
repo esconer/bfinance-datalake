@@ -1652,19 +1652,48 @@ class UnifiedLakeEngine:
 
     def fii_dii_flows(self, start: str | date | None = None, end: str | date | None = None) -> pd.DataFrame:
         """Return daily Cash Market FII/FPI and DII net inflows/outflows (in Rs Crores)."""
+        s_dt = _to_naive_timestamp(start) if start is not None else None
+        e_dt = _to_naive_timestamp(end) if end is not None else None
+        if s_dt is not None and e_dt is not None and s_dt > e_dt:
+            return pd.DataFrame()
         p = self.root / "flows" / "cash_fii_dii_flows.parquet"
         if not p.exists():
             return pd.DataFrame()
         df = read_table_safe(p)
         if df.empty or "Date" not in df.columns:
             return df
-        df["Date"] = pd.to_datetime(df["Date"]).dt.normalize()
-        if start is not None:
-            df = df[df["Date"] >= _to_naive_timestamp(start)]
-        if end is not None:
-            df = df[df["Date"] <= _to_naive_timestamp(end)]
+        df["Date"] = pd.to_datetime(df["Date"], format="mixed", errors="coerce").dt.normalize()
+        df = df.dropna(subset=["Date"])
+        if s_dt is not None:
+            df = df[df["Date"] >= s_dt]
+        if e_dt is not None:
+            df = df[df["Date"] <= e_dt]
         sort_cols = [c for c in ("Date", "category") if c in df.columns]
         return df.sort_values(sort_cols).reset_index(drop=True) if sort_cols else df.reset_index(drop=True)
+
+    def fpi_monthly_flows(
+        self,
+        start: str | date | None = None,
+        end: str | date | None = None,
+    ) -> pd.DataFrame:
+        """Return NSDL calendar-year monthly FPI net flows (`flows/fpi_monthly_flows.parquet`)."""
+        s_dt = _to_naive_timestamp(start) if start is not None else None
+        e_dt = _to_naive_timestamp(end) if end is not None else None
+        if s_dt is not None and e_dt is not None and s_dt > e_dt:
+            return pd.DataFrame()
+        p = self.root / "flows" / "fpi_monthly_flows.parquet"
+        if not p.exists():
+            return pd.DataFrame()
+        df = read_table_safe(p)
+        if df.empty or "Date" not in df.columns:
+            return df
+        df["Date"] = pd.to_datetime(df["Date"], format="mixed", errors="coerce").dt.normalize()
+        df = df.dropna(subset=["Date"])
+        if s_dt is not None:
+            df = df[df["Date"] >= s_dt]
+        if e_dt is not None:
+            df = df[df["Date"] <= e_dt]
+        return df.sort_values("Date").reset_index(drop=True)
 
     def participant_oi(
         self,
@@ -2140,6 +2169,7 @@ class UnifiedLakeEngine:
                     "participant_oi": "flows/fao_participant_oi_*.parquet",
                     "participant_vol": "flows/fao_participant_vol_*.parquet",
                     "fii_dii": "flows/cash_fii_dii_flows.parquet",
+                    "fpi_monthly_flows": "flows/fpi_monthly_flows.parquet",
                     "annual_reports": "documents/annual_reports.parquet",
                     "concalls": "documents/concalls_and_filings.parquet",
                     "fx_rates": "macro/fx_rates_inr.parquet",

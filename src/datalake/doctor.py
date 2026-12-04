@@ -213,6 +213,56 @@ def unexplained_price_jumps(
     return pd.DataFrame(hits, columns=cols).sort_values(["LikelyMissingAction", "PctDrop"], ascending=[False, True]).reset_index(drop=True)
 
 
+class _AuditDatasetsDict(dict):
+    """Dict of audited dataset categories with legacy `macro` compatibility lookup."""
+
+    def _legacy_macro_view(self) -> dict[str, Any]:
+        siblings = [self[k] for k in ("macro_fx", "macro_rates") if k in self]
+        present = [s for s in siblings if s["files"] > 0 and s["row_count"] > 0]
+        if not present:
+            return {
+                "files": 0,
+                "earliest_date": None,
+                "latest_date": None,
+                "missing_years": [],
+                "schema_variants": 0,
+                "row_count": 0,
+                "status": "missing",
+                "issues": ["No parquet files found on disk"],
+            }
+        earliest_vals = [s["earliest_date"] for s in present if s["earliest_date"]]
+        latest_vals = [s["latest_date"] for s in present if s["latest_date"]]
+        issues = [iss for s in present for iss in s["issues"]]
+        status = "degraded" if any(s["status"] == "degraded" for s in present) else "healthy"
+        return {
+            "files": sum(s["files"] for s in present),
+            "earliest_date": min(earliest_vals) if earliest_vals else None,
+            "latest_date": max(latest_vals) if latest_vals else None,
+            "missing_years": [],
+            "schema_variants": 1,
+            "row_count": sum(s["row_count"] for s in present),
+            "status": status,
+            "issues": issues,
+        }
+
+    def __contains__(self, key: object) -> bool:
+        if key == "macro" and not super().__contains__(key):
+            return super().__contains__("macro_fx") or super().__contains__("macro_rates")
+        return super().__contains__(key)
+
+    def __getitem__(self, key: Any) -> Any:
+        if key == "macro" and not super().__contains__(key):
+            if super().__contains__("macro_fx") or super().__contains__("macro_rates"):
+                return self._legacy_macro_view()
+        return super().__getitem__(key)
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        if key == "macro" and not super().__contains__(key):
+            if super().__contains__("macro_fx") or super().__contains__("macro_rates"):
+                return self._legacy_macro_view()
+        return super().get(key, default)
+
+
 class LakeDoctor:
     """
     Self-healing & crash-recovery engine for bfinance-datalake.
@@ -302,8 +352,13 @@ class LakeDoctor:
             "indices/index_constituents_live.parquet": "live_index_constituents",
             "deals/short_selling.parquet": "nse_short_selling",
         }
+        _month_targets = {
+            "mutual_funds/amfi_monthly_aum.parquet": "amfi_monthly_aum",
+        }
         cached_sym_counts: dict[str, dict[str, int]] = {}
-        cached_date_counts: dict[str, dict[str, int]] = {}
+        cached_date_counts: dict[str, dict[str, int]] = {
+            "amfi_monthly_aum": {},
+        }
 
         for pq_path in sorted(self.cfg.root_dir.rglob("*.parquet")):
             try:
@@ -391,6 +446,10 @@ class LakeDoctor:
                     ds_dt = _date_targets[rel_pq]
                     iso_s = pd.to_datetime(df["Date"], errors="coerce").dt.strftime("%Y-%m-%d").dropna()
                     cached_date_counts[ds_dt] = iso_s.value_counts().to_dict()
+                if rel_pq in _month_targets and "Date" in df.columns:
+                    ds_mo = _month_targets[rel_pq]
+                    ym_s = pd.to_datetime(df["Date"], format="mixed", errors="coerce").dt.strftime("%Y-%m").dropna()
+                    cached_date_counts[ds_mo] = ym_s.value_counts().to_dict()
 
             if df.empty or "Date" not in df.columns:
                 continue
@@ -685,7 +744,7 @@ class LakeDoctor:
         stale_days: int = 30,
     ) -> dict[str, Any]:
         """
-        Standalone completeness, freshness, and schema-drift audit across all 18 datalake categories.
+        Standalone completeness, freshness, and schema-drift audit across all 22 datalake categories.
         Returns per-category metrics (`files`, `earliest_date`, `latest_date`, `missing_years`,
         `schema_variants`, `row_count`, `status`, `issues`) plus a top-level summary and `p0_issues`.
         """
@@ -702,12 +761,15 @@ class LakeDoctor:
             ("equities_bse", "equities/bse_cm_*.parquet", True, 2006, ("Date",), stale_days),
             ("fo_nse", "derivatives/nse_fo_*.parquet", True, 2000, ("Date",), stale_days),
             ("fo_bse", "derivatives/bse_fo_*.parquet", True, 2024, ("Date",), stale_days),
+            ("fo_ban_list", "derivatives/fo_ban_list.parquet", False, None, ("Date",), stale_days),
             ("indices_30y", "indices/nifty_30y_ohlc_tri_pe.parquet", False, 2000, ("Date",), stale_days),
             ("indices_daily", "indices/ind_close_all_*.parquet", True, 2012, ("Date",), stale_days),
             ("amfi_nav", "mutual_funds/amfi_nav_*.parquet", True, 2006, ("Date",), stale_days),
+            ("amfi_monthly_aum", "mutual_funds/amfi_monthly_aum.parquet", False, None, ("Date",), max(stale_days, 65)),
             ("participant_oi", "flows/fao_participant_oi_*.parquet", True, 2012, ("Date",), stale_days),
             ("participant_vol", "flows/fao_participant_vol_*.parquet", True, 2012, ("Date",), stale_days),
             ("cash_fii_dii", "flows/cash_fii_dii_flows.parquet", False, None, ("Date",), stale_days),
+            ("fpi_monthly_flows", "flows/fpi_monthly_flows.parquet", False, None, ("Date",), max(stale_days, 65)),
             ("bulk_block_deals", "deals/bulk_block_deals.parquet", False, 2005, ("Date",), stale_days),
             ("insider_pit", "deals/insider_trading_pit.parquet", False, 2018, ("Date", "date", "FilingTimestamp"), stale_days),
             ("short_selling", "deals/short_selling.parquet", False, None, ("Date",), stale_days),
@@ -715,10 +777,11 @@ class LakeDoctor:
             ("shareholding", "shareholding/*.parquet", False, None, ("QuarterEnd", "Date"), max(stale_days, 180)),
             ("corporate_actions", "actions/*.parquet", False, 2000, ("ExDate", "MeetingDate", "Date"), stale_days),
             ("universe_masters", "universe/*.parquet", False, None, ("Date", "ChangeDate", "SnapshotDate"), None),
-            ("macro", "macro/*.parquet", False, None, ("Date",), max(stale_days, 45)),
+            ("macro_fx", "macro/fx_rates_inr.parquet", False, None, ("Date",), stale_days),
+            ("macro_rates", "macro/india_macro_rates.parquet", False, None, ("Date",), max(stale_days, 75)),
         ]
 
-        datasets: dict[str, dict[str, Any]] = {}
+        datasets: dict[str, dict[str, Any]] = _AuditDatasetsDict()
         p0_issues: list[str] = []
 
         def _extract_file_dates(
