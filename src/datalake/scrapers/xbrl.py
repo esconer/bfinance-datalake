@@ -605,7 +605,7 @@ class XBRLScraper:
                     dedup_cols=["Symbol", "NatureOfReport", "PeriodType", "PeriodEnd"],
                     sort_cols=["Symbol", "PeriodEnd", "PeriodType"],
                 )
-                self.state.record("xbrl_financials_symbol", sym, "OK", len(rows))
+            self.state.record("xbrl_financials_symbol", sym, "OK", len(rows))
         return len(rows)
 
     async def sync_symbol_financials_nse(self, symbol: str) -> None:

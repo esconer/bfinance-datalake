@@ -1,10 +1,9 @@
-import shutil
 import tempfile
 import unittest
 from pathlib import Path
 import pandas as pd
 
-from datalake.engine import LakeTicker, SecurityIdentity, UnifiedLakeEngine
+from datalake.engine import LakeTicker, UnifiedLakeEngine
 
 
 class TestUnifiedLakeEngine(unittest.TestCase):

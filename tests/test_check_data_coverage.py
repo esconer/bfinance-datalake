@@ -70,7 +70,6 @@ def test_judge_global_flags_stale_and_null(cov, tmp_path: Path):
 
 def test_etf_structural_na_vs_stock_gap(cov):
     specs = {s.name: s for s in cov.DATASETS}
-    fundamentals = specs["fundamentals"]
     global_results = [{"name": "fundamentals", "entities": {
         "NIFTYBEES": {"rows": 0}, "RELIANCE": {"rows": 0}}}]
     entities = [

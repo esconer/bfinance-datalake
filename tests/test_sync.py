@@ -48,7 +48,7 @@ class TestSyncEngine(unittest.TestCase):
             self.assertIn(rel_key, manifest["files"])
             self.assertEqual(manifest["files"][rel_key]["asset_name"], "equities__nse_cm_2026.parquet")
 
-            staged = prepare_release_staging(src, stg)
+            prepare_release_staging(src, stg)
             self.assertIn("manifest.json", [p.name for p in stg.glob("*")])
             self.assertIn("state.db", [p.name for p in stg.glob("*")])
             self.assertIn("equities__nse_cm_2026.parquet", [p.name for p in stg.glob("*")])

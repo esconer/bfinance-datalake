@@ -362,10 +362,9 @@ def test_bug_fix_2_audit_suite():
                         status_code=200,
                         content=f'{{"data":[{{"fromYr":"2025","toYr":"2026","fileName":"https://nsearchives.nseindia.com/ar/{sym}_2026.pdf"}}]}}'.encode(),
                     )
-                scrip = url.split("scripcode=")[-1].split("&")[0]
                 return SimpleHTTPResponse(
                     status_code=200,
-                    content=f'{{"Table":[{{"year":"2026","file_name":"report_2026.pdf"}}]}}'.encode(),
+                    content='{"Table":[{"year":"2026","file_name":"report_2026.pdf"}]}'.encode(),
                 )
 
         dd = DealsAndDocumentsScraper(_MockARHttp(), state, cfg)
@@ -992,7 +991,7 @@ def test_nse_specific_extensions_and_bse_separation():
         idx_path = cfg.root_dir / "indices" / "index_constituents_live.parquet"
         assert idx_path.exists()
         idx_df = read_table_safe(idx_path)
-        
+
         # Verify equity constituents (TCS)
         assert "TCS" in idx_df["Symbol"].values
         # Verify SME Emerge constituents (AIMTRON)

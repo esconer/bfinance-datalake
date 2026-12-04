@@ -381,7 +381,6 @@ class TestRemoteAndStorageLayout(unittest.TestCase):
 
     def test_remote_slice_mem_cache(self):
         client = RemoteLakeClient("user/bfinance-datalake", load_httpfs=False)
-        network_calls = 0
         test_df = pd.DataFrame({"Symbol": ["RELIANCE"], "Close": [2800.0]})
 
         # Seed in-memory slice cache directly
