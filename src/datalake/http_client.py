@@ -120,6 +120,13 @@ class SimpleHTTPResponse:
     def json(self):
         return _json.loads(self.text)
 
+    def header(self, name: str, default: str = "") -> str:
+        target = name.lower()
+        for k, v in self.headers.items():
+            if k.lower() == target:
+                return v
+        return default
+
     def raise_for_status(self) -> None:
         if self.status_code >= 400:
             raise RuntimeError(f"HTTP {self.status_code}")
@@ -236,37 +243,52 @@ class ResilientHTTPClient:
                 else:
                     raise RuntimeError("curl_cffi or httpx required for live network calls")
 
-                if resp.status_code in (401, 403, 404, 429, 503) and ("www.nseindia.com" in url or prime_nse):
+                is_nse_api_404_retryable = (
+                    resp.status_code == 404
+                    and "www.nseindia.com/api/" in url
+                    and "/api/download_xbrl" not in url
+                    and "/api/zipem" not in url
+                    and attempt == 0
+                )
+                if (
+                    resp.status_code in (401, 403, 429, 503) or is_nse_api_404_retryable
+                ) and ("www.nseindia.com" in url or prime_nse):
                     if is_nsearchives and fallback_proxy:
                         proxy_resp = await self.fetch_archive_via_proxy(url, timeout=timeout)
                         if proxy_resp.status_code in (200, 404):
                             return proxy_resp
-                    self._nse_primed = False
-                    await asyncio.sleep(1.5 * (attempt + 1))
-                    await self._prime_host("nse", reset_session=True)
-                    continue
+                    if attempt + 1 < retries:
+                        self._nse_primed = False
+                        await asyncio.sleep(1.5 * (attempt + 1))
+                        await self._prime_host("nse", reset_session=True)
+                        continue
+                    return resp
                 elif resp.status_code in (401, 403):
                     if is_nsearchives and fallback_proxy:
                         proxy_resp = await self.fetch_archive_via_proxy(url, timeout=timeout)
                         if proxy_resp.status_code in (200, 404):
                             return proxy_resp
-                    if prime_nse or "nseindia.com" in url:
-                        self._nse_primed = False
-                        await asyncio.sleep(0.5 if is_nsearchives else 1.5 * (attempt + 1))
-                        await self._prime_host("nse", reset_session=(attempt > 0))
-                        continue
-                    if prime_bse or "bseindia.com" in url:
-                        self._bse_primed = False
-                        await asyncio.sleep(1.5 * (attempt + 1))
-                        await self._prime_host("bse", reset_session=(attempt > 0))
-                        continue
+                    if attempt + 1 < retries:
+                        if prime_nse or "nseindia.com" in url:
+                            self._nse_primed = False
+                            await asyncio.sleep(0.5 if is_nsearchives else 1.5 * (attempt + 1))
+                            await self._prime_host("nse", reset_session=(attempt > 0))
+                            continue
+                        if prime_bse or "bseindia.com" in url:
+                            self._bse_primed = False
+                            await asyncio.sleep(1.5 * (attempt + 1))
+                            await self._prime_host("bse", reset_session=(attempt > 0))
+                            continue
+                    return resp
 
                 if resp.status_code in (429, 500, 502, 503, 504):
-                    await asyncio.sleep(1.5 * (2 ** attempt))
-                    continue
+                    if attempt + 1 < retries:
+                        await asyncio.sleep(1.5 * (2 ** attempt))
+                        continue
+                    return resp
 
-                enc = (resp.headers.get("Content-Encoding") or resp.headers.get("content-encoding") or "").lower()
-                expected_len = resp.headers.get("Content-Length") or resp.headers.get("content-length")
+                enc = resp.header("content-encoding").lower()
+                expected_len = resp.header("content-length")
                 if not enc and expected_len and expected_len.isdigit() and len(resp.content) < int(expected_len):
                     raise RuntimeError(
                         f"Truncated HTTP download from {url}: got {len(resp.content)} of {expected_len} bytes"
@@ -457,14 +479,15 @@ class ResilientHTTPClient:
     async def _prime_host(self, target: str, reset_session: bool = False) -> None:
         async with self._prime_lock:
             if reset_session and HAS_CURL_CFFI and self.curl_session is not None:
-                try:
-                    await self.curl_session.close()
-                except Exception:
-                    pass
+                old_session = self.curl_session
                 self._profile_idx = (self._profile_idx + 1) % len(_IMPERSONATE_PROFILES)
                 self.curl_session = CurlAsyncSession(
                     impersonate=_IMPERSONATE_PROFILES[self._profile_idx], timeout=45.0
                 )
+                try:
+                    await old_session.close()
+                except Exception as close_exc:
+                    logger.debug("[Prime %s] old session close ignored: %s", target, close_exc)
                 self._nse_primed = False
                 self._bse_primed = False
                 self._nifty_primed = False

@@ -14,7 +14,7 @@ import urllib.request
 import zlib
 import pandas as pd
 
-from datalake.engine import _escape_sql_literal
+from datalake.engine import UnifiedLakeEngine, _escape_sql_literal, _to_naive_timestamp
 
 try:
     import duckdb
@@ -69,6 +69,7 @@ class RemoteLakeClient:
         self._screener_df_cache: pd.DataFrame | None = None
         self._fo_max_date_cache: dict[str, str] = {}
         self._manifest_cache: dict[str, Any] | None = None
+        self._mf_latest_cache: pd.DataFrame | None = None
 
         # IMPORTANT: Do NOT set Authorization on _http_pool default headers, because
         # objects.githubusercontent.com (Azure CDN) returns 403 if Bearer auth is sent with ?sig= SAS URLs.
@@ -259,10 +260,10 @@ class RemoteLakeClient:
                 raw_urls.append(self._asset_url("compacted", f"{prefix}hist.parquet"))
                 for yr in range(max(start_year, c_max + 1), end_year + 1):
                     raw_urls.append(self._asset_url("equities", f"{prefix}{yr}.parquet"))
-                return self._resolve_cdn_urls_parallel(raw_urls)
+                return [u for u in self._resolve_cdn_urls_parallel(raw_urls) if u]
 
         raw_urls = [self._asset_url("equities", f"{prefix}{yr}.parquet") for yr in range(start_year, end_year + 1)]
-        return self._resolve_cdn_urls_parallel(raw_urls)
+        return [u for u in self._resolve_cdn_urls_parallel(raw_urls) if u]
 
     @staticmethod
     def _clean_sym(symbol: str) -> str:
@@ -354,6 +355,35 @@ class RemoteLakeClient:
         if meta.get("bse_code"):
             return str(meta["bse_code"])
         return sym
+
+    def _all_aliases_for_symbol(self, symbol: str, exchange: str = "NSE") -> list[str]:
+        """Return canonical symbol plus all historical rename aliases mapping to it."""
+        clean = self._clean_sym(symbol)
+        exch = exchange.upper()
+        canon = self._resolve_for_exchange(clean, exch)
+        out: list[str] = [canon]
+        if clean not in out:
+            out.append(clean)
+        idx_data = self._load_ticker_index(exch) if self.use_pack else None
+        if not idx_data and exch == "NSE":
+            idx_data = getattr(self, "_ticker_index", None)
+        if idx_data:
+            for alias, target in idx_data.get("aliases", {}).items():
+                if target == canon and alias not in out:
+                    out.append(alias)
+        return out
+
+    def _fo_aliases(self, symbol: str) -> list[str]:
+        sym = self._clean_sym(symbol)
+        if sym == "NIFTY":
+            return ["NIFTY", "S&P CNX NIFTY", "CNX NIFTY"]
+        if sym == "BANKNIFTY":
+            return ["BANKNIFTY", "CNX BANK", "BANK NIFTY"]
+        if sym in ("NIFTYIT", "CNXIT", "CNX IT"):
+            return ["NIFTYIT", "CNX IT", "CNXIT"]
+        if sym in ("NIFTYMID50", "NFTYMCAP50"):
+            return ["NIFTYMID50", "NFTYMCAP50"]
+        return self._all_aliases_for_symbol(sym, "NSE")
 
     @staticmethod
     def _select_clause(columns: list[str] | None) -> str:
@@ -481,8 +511,17 @@ class RemoteLakeClient:
         import numpy as np
         if df.empty:
             return df
-        out = df.sort_values("Date").reset_index(drop=True).copy()
-        out["Date"] = pd.to_datetime(out["Date"]).dt.normalize()
+        out = df.copy()
+        try:
+            out["Date"] = pd.to_datetime(out["Date"], errors="coerce")
+        except ValueError:
+            out["Date"] = pd.to_datetime(out["Date"], errors="coerce", utc=True)
+        if getattr(out["Date"].dt, "tz", None) is not None:
+            out["Date"] = out["Date"].dt.tz_localize(None)
+        out["Date"] = out["Date"].dt.normalize()
+        out = out.dropna(subset=["Date"]).sort_values("Date").reset_index(drop=True)
+        if out.empty:
+            return out
         out["Dividends"] = 0.0
         out["Stock Splits"] = 0.0
 
@@ -491,49 +530,82 @@ class RemoteLakeClient:
             trading_dates = out["Date"].to_numpy()
             min_dt, max_dt = trading_dates[0], trading_dates[-1]
             for ex_str, div_val, split_val in actions_list:
-                ex_dt = pd.Timestamp(ex_str).normalize().to_datetime64()
+                ex_dt = _to_naive_timestamp(ex_str).to_datetime64()
+                dv = float(div_val) if pd.notna(div_val) else 0.0
+                sv = float(split_val) if pd.notna(split_val) else 1.0
+                valid_sv = np.isfinite(sv) and sv > 0.0 and sv != 1.0
                 if min_dt <= ex_dt <= max_dt:
                     idx = int(np.searchsorted(trading_dates, ex_dt, side="left"))
                     if 0 <= idx < len(out):
-                        if div_val > 0:
-                            out.loc[idx, "Dividends"] += float(div_val)
-                        if split_val != 1.0:
+                        if np.isfinite(dv) and dv > 0.0:
+                            out.loc[idx, "Dividends"] += dv
+                        if valid_sv:
                             cur_s = out.loc[idx, "Stock Splits"]
-                            out.loc[idx, "Stock Splits"] = float(split_val) if cur_s == 0.0 else cur_s * float(split_val)
-                elif ex_dt > max_dt and split_val != 1.0:
-                    post_window_split /= float(split_val)
+                            out.loc[idx, "Stock Splits"] = sv if cur_s == 0.0 else cur_s * sv
+                elif ex_dt > max_dt and valid_sv:
+                    post_window_split /= sv
 
-        split_mult = out["Stock Splits"].replace(0.0, 1.0).to_numpy(dtype=float)
+        raw_split = out["Stock Splits"].replace(0.0, 1.0).to_numpy(dtype=float)
+        split_mult = np.where(np.isfinite(raw_split) & (raw_split > 0.0), raw_split, 1.0)
         rev_cum_splits = np.cumprod(split_mult[::-1])[::-1]
         cum_split = np.ones(len(out), dtype=float)
         if len(out) > 1:
             cum_split[:-1] = 1.0 / rev_cum_splits[1:]
         cum_split *= post_window_split
 
+        raw_cum_split = cum_split.copy()
+        is_already_adj = np.zeros(len(out), dtype=bool)
         if "PrevClose" in out.columns and "TurnoverValue" in out.columns:
-            is_already_adj = out["PrevClose"].isna() & out["TurnoverValue"].isna()
-            cum_split = np.where(is_already_adj.to_numpy(), 1.0, cum_split)
+            is_already_adj = (out["PrevClose"].isna() & out["TurnoverValue"].isna()).to_numpy()
+            cum_split = np.where(is_already_adj, 1.0, cum_split)
 
-        close_arr = out["Close"].to_numpy(dtype=float)
+        close_arr = pd.to_numeric(out["Close"], errors="coerce").to_numpy(dtype=float)
         div_arr = out["Dividends"].to_numpy(dtype=float)
         div_step = np.ones(len(out), dtype=float)
         if len(out) > 1:
             prev_close = close_arr[:-1]
             ex_divs = div_arr[1:]
-            valid = (ex_divs > 0.0) & (prev_close > 0.0) & (ex_divs < prev_close)
+            eff_divs = np.where(is_already_adj[:-1], ex_divs * raw_cum_split[:-1], ex_divs)
+            valid = (eff_divs > 0.0) & (prev_close > 0.0) & (eff_divs < prev_close)
             step = np.ones(len(out) - 1, dtype=float)
-            step[valid] = 1.0 - (ex_divs[valid] / prev_close[valid])
+            step[valid] = 1.0 - (eff_divs[valid] / prev_close[valid])
+
+            # Match OHLCVAdjuster demerger / special pre-open PrevClose adjustment
+            if "PrevClose" in out.columns:
+                prev_c_col = pd.to_numeric(out["PrevClose"], errors="coerce").to_numpy(dtype=float)[1:]
+                days_diff = out["Date"].diff().dt.days.to_numpy()[1:]
+                if "Series" in out.columns:
+                    s_arr = out["Series"].astype(str).str.strip().to_numpy()
+                    same_series = s_arr[1:] == s_arr[:-1]
+                else:
+                    same_series = np.ones(len(out) - 1, dtype=bool)
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    ratio = np.where(prev_close > 0.0, prev_c_col / prev_close, 1.0)
+                unexplained_gap = (
+                    (split_mult[1:] == 1.0)
+                    & (div_arr[1:] == 0.0)
+                    & (prev_c_col > 0.0)
+                    & (prev_close > 0.0)
+                    & (days_diff <= 7)
+                    & same_series
+                    & (ratio > 0.10)
+                    & (ratio < 0.985)
+                )
+                if unexplained_gap.any():
+                    step[unexplained_gap] *= ratio[unexplained_gap]
+
             div_step[:-1] = np.cumprod(step[::-1])[::-1]
 
         total_factor = cum_split * div_step
-        out["Adj Close"] = np.round(out["Close"] * total_factor, 4)
+        out["Adj Close"] = np.round(close_arr * total_factor, 4)
         if auto_adjust:
-            for col in ("Open", "High", "Low", "Close"):
+            for col in ("Open", "High", "Low", "Close", "Last", "PrevClose"):
                 if col in out.columns:
-                    out[col] = np.round(out[col] * total_factor, 4)
+                    out[col] = np.round(pd.to_numeric(out[col], errors="coerce") * total_factor, 4)
+            safe_split = np.where(cum_split > 0.0, cum_split, np.nan)
             for vcol in ("Volume", "DeliverableQty"):
                 if vcol in out.columns:
-                    out[vcol] = (out[vcol] / cum_split).round()
+                    out[vcol] = (pd.to_numeric(out[vcol], errors="coerce") / safe_split).round()
             out["Dividends"] = np.round(out["Dividends"] * cum_split, 4)
         return out
 
@@ -577,10 +649,10 @@ class RemoteLakeClient:
             h_df = frames[0].copy()
             if "Adj Close" in h_df.columns and p_fac != 1.0:
                 h_df["Adj Close"] = (h_df["Adj Close"] * p_fac).round(4)
-            if s_fac != 1.0:
+            if s_fac > 0.0 and s_fac != 1.0 and pd.notna(s_fac):
                 for vcol in ("Volume", "DeliverableQty"):
                     if vcol in h_df.columns:
-                        h_df[vcol] = (h_df[vcol] / s_fac).round()
+                        h_df[vcol] = (pd.to_numeric(h_df[vcol], errors="coerce") / s_fac).round()
             frames[0] = h_df
 
         df = pd.concat(frames, ignore_index=True)
@@ -599,7 +671,8 @@ class RemoteLakeClient:
                     df[c] = (df[c] * ratio).round(4)
             if "Stock Splits" in df.columns:
                 import numpy as np
-                sp_arr = pd.to_numeric(df["Stock Splits"], errors="coerce").fillna(0.0).replace(0.0, 1.0).to_numpy(dtype=float)
+                raw_sp = pd.to_numeric(df["Stock Splits"], errors="coerce").fillna(0.0).replace(0.0, 1.0).to_numpy(dtype=float)
+                sp_arr = np.where(np.isfinite(raw_sp) & (raw_sp > 0.0), raw_sp, 1.0)
                 rev_cum = np.cumprod(sp_arr[::-1])[::-1]
                 cum_sp = np.ones(len(df), dtype=float)
                 if len(df) > 1:
@@ -630,15 +703,37 @@ class RemoteLakeClient:
         columns: list[str] | None = None,
         auto_adjust: bool = True,
         use_pack: bool | None = None,
+        start: str | date | None = None,
+        end: str | date | None = None,
     ) -> pd.DataFrame:
         """
         Stream a single stock's OHLCV + Delivery over HTTPS from NSE or BSE.
         - `use_pack=True` (default): Uses per-ticker `.pack` byte range (~120 ms), with auto-fallback to DuckDB `httpfs`.
         - `use_pack=False`: Queries compacted/yearly `.parquet` files directly via DuckDB `httpfs`.
         """
+        s_dt = _to_naive_timestamp(start) if start is not None else None
+        e_dt = _to_naive_timestamp(end) if end is not None else None
+        if s_dt is not None and e_dt is not None and s_dt > e_dt:
+            return pd.DataFrame()
+        if s_dt is not None:
+            start_year = s_dt.year
+        if e_dt is not None:
+            end_year = e_dt.year
+
         sym, exch, is_explicit = self._parse_symbol_and_exchange(symbol, exchange)
         if start_year > end_year:
             start_year, end_year = end_year, start_year
+
+        def _clip_dates(frame: pd.DataFrame) -> pd.DataFrame:
+            if frame.empty or (s_dt is None and e_dt is None) or "Date" not in frame.columns:
+                return frame
+            dts = pd.to_datetime(frame["Date"]).dt.normalize()
+            mask = pd.Series(True, index=frame.index)
+            if s_dt is not None:
+                mask &= dts >= s_dt
+            if e_dt is not None:
+                mask &= dts <= e_dt
+            return frame[mask].reset_index(drop=True)
 
         should_use_pack = self.use_pack if use_pack is None else use_pack
 
@@ -646,22 +741,22 @@ class RemoteLakeClient:
         if should_use_pack:
             pack_df = self._try_pack_history(sym, start_year, end_year, exch, columns, auto_adjust)
             if pack_df is not None and not pack_df.empty:
-                return pack_df
+                return _clip_dates(pack_df)
             # Auto-fallback to other exchange pack if not explicitly locked
             if not is_explicit:
                 alt_exch = "BSE" if exch == "NSE" else "NSE"
                 alt_df = self._try_pack_history(sym, start_year, end_year, alt_exch, columns, auto_adjust)
                 if alt_df is not None and not alt_df.empty:
-                    return alt_df
+                    return _clip_dates(alt_df)
             if pack_df is not None:
-                return pack_df
+                return _clip_dates(pack_df)
 
         # 2. DuckDB httpfs Path (Two-Tier Compacted or Yearly Parquet)
         df = self._httpfs_history(sym, start_year, end_year, exch, columns, auto_adjust)
         if df.empty and not is_explicit:
             alt_exch = "BSE" if exch == "NSE" else "NSE"
             df = self._httpfs_history(sym, start_year, end_year, alt_exch, columns, auto_adjust)
-        return df
+        return _clip_dates(df)
 
     def _httpfs_history(
         self,
@@ -710,14 +805,19 @@ class RemoteLakeClient:
             """
             df = self._safe_query(query, [target_key, sym, start_year, end_year])
         else:
+            aliases = self._all_aliases_for_symbol(sym, "NSE")
+            placeholders = ", ".join(["?"] * len(aliases))
             query = f"""
                 SELECT {sel}
                 FROM read_parquet([{url_list_sql}])
-                WHERE Symbol = ?
+                WHERE Symbol IN ({placeholders})
                   AND EXTRACT(YEAR FROM CAST(Date AS DATE)) BETWEEN ? AND ?
                 ORDER BY Date ASC
             """
-            df = self._safe_query(query, [target_key, start_year, end_year])
+            df = self._safe_query(query, [*aliases, start_year, end_year])
+            if not df.empty:
+                df = UnifiedLakeEngine._dedup_nse_equity_series(df)
+                df = df.sort_values("Date").drop_duplicates(subset=["Date"], keep="last").reset_index(drop=True)
             # If empty on NSE and user passed a 6-digit BSE code, auto-fallback to BSE httpfs
             if df.empty and sym.isdigit():
                 return self._httpfs_history(sym, start_year, end_year, "BSE", columns, auto_adjust)
@@ -814,16 +914,26 @@ class RemoteLakeClient:
                 """,
                 [*clean_syms, *clean_syms, start_year, end_year],
             )
-        return self._safe_query(
+        expanded_syms: list[str] = []
+        for s in clean_syms:
+            for al in self._all_aliases_for_symbol(s, "NSE"):
+                if al not in expanded_syms:
+                    expanded_syms.append(al)
+        exp_placeholders = ", ".join(["?"] * len(expanded_syms))
+        df = self._safe_query(
             f"""
             SELECT {sel}
             FROM read_parquet([{url_list_sql}])
-            WHERE Symbol IN ({placeholders})
+            WHERE Symbol IN ({exp_placeholders})
               AND EXTRACT(YEAR FROM CAST(Date AS DATE)) BETWEEN ? AND ?
             ORDER BY Symbol, Date ASC
             """,
-            [*clean_syms, start_year, end_year],
+            [*expanded_syms, start_year, end_year],
         )
+        if not df.empty and "Series" in df.columns and "Symbol" in df.columns:
+            deduped = [UnifiedLakeEngine._dedup_nse_equity_series(grp) for _, grp in df.groupby("Symbol", sort=False)]
+            df = pd.concat(deduped, ignore_index=True).sort_values(["Symbol", "Date"]).reset_index(drop=True)
+        return df
 
     def _safe_query(self, query: str, params: list[Any] | None = None) -> pd.DataFrame:
         """Execute a DuckDB SQL query, gracefully returning an empty DataFrame if remote asset is not found (HTTP 404)."""
@@ -929,10 +1039,14 @@ class RemoteLakeClient:
         url = self._resolve_cdn_url(self._asset_url("fundamentals", "xbrl_financials.parquet"))
         if not url:
             return pd.DataFrame()
+        aliases = self._all_aliases_for_symbol(symbol, "NSE")
+        ph = ", ".join(["?"] * len(aliases))
         return self._safe_query(
-            f"SELECT * FROM read_parquet('{url}') WHERE Symbol = ? AND PeriodType = ? ORDER BY PeriodEnd ASC",
-            [self._clean_sym(symbol), period_type],
+            f"SELECT * FROM read_parquet('{url}') WHERE Symbol IN ({ph}) AND PeriodType = ? ORDER BY PeriodEnd ASC",
+            [*aliases, period_type],
         )
+
+    fundamentals = financials
 
     def shareholding(self, symbol: str, exchange: str | None = None, use_pack: bool | None = None) -> pd.DataFrame:
         """Stream a company's Shareholding & Promoter Pledge history from NSE + BSE Dossier or httpfs."""
@@ -982,9 +1096,11 @@ class RemoteLakeClient:
         url = self._resolve_cdn_url(self._asset_url("shareholding", "nse_shareholding_summary.parquet"))
         if not url:
             return pd.DataFrame()
+        aliases = self._all_aliases_for_symbol(sym, "NSE")
+        ph = ", ".join(["?"] * len(aliases))
         return self._safe_query(
-            f"SELECT * FROM read_parquet('{url}') WHERE Symbol = ? ORDER BY QuarterEnd ASC",
-            [self._resolve_for_exchange(sym, "NSE")],
+            f"SELECT * FROM read_parquet('{url}') WHERE Symbol IN ({ph}) ORDER BY QuarterEnd ASC",
+            aliases,
         )
 
     def named_holders(self, symbol: str, use_pack: bool | None = None) -> pd.DataFrame:
@@ -1000,28 +1116,50 @@ class RemoteLakeClient:
         url = self._resolve_cdn_url(self._asset_url("shareholding", "named_shareholders.parquet"))
         if not url:
             return pd.DataFrame()
+        aliases = self._all_aliases_for_symbol(symbol, "NSE")
+        ph = ", ".join(["?"] * len(aliases))
         return self._safe_query(
-            f"SELECT * FROM read_parquet('{url}') WHERE Symbol = ? ORDER BY QuarterEnd DESC, PctOfTotal DESC",
-            [self._clean_sym(symbol)],
+            f"SELECT * FROM read_parquet('{url}') WHERE Symbol IN ({ph}) ORDER BY QuarterEnd DESC, PctOfTotal DESC",
+            aliases,
         )
 
-    def corporate_actions(self, symbol: str, exchange: str | None = None, use_pack: bool | None = None) -> pd.DataFrame:
+    def corporate_actions(
+        self,
+        symbol: str,
+        exchange: str | None = None,
+        use_pack: bool | None = None,
+        include_non_adjusting: bool = True,
+    ) -> pd.DataFrame:
         """Stream parsed corporate actions (splits, bonuses, dividends) from NSE or BSE."""
+        def _norm_ca(frame: pd.DataFrame) -> pd.DataFrame:
+            if frame.empty:
+                return frame
+            out = frame.copy()
+            if "ExDate_1" in out.columns and "ExDate" not in out.columns:
+                out = out.rename(columns={"ExDate_1": "ExDate"})
+            elif "ExDate" not in out.columns:
+                for cand in ("exDate", "exdate", "Ex_date"):
+                    if cand in out.columns:
+                        out["ExDate"] = out[cand]
+                        break
+            if "ExDate" in out.columns:
+                out["ExDate"] = pd.to_datetime(out["ExDate"], errors="coerce")
+                out = out.sort_values("ExDate").reset_index(drop=True)
+            if not include_non_adjusting:
+                div = pd.to_numeric(out["DividendPerShareRs"], errors="coerce").fillna(0.0) if "DividendPerShareRs" in out.columns else pd.Series(0.0, index=out.index)
+                sm = pd.to_numeric(out["ShareMultiplier"], errors="coerce").fillna(1.0) if "ShareMultiplier" in out.columns else pd.Series(1.0, index=out.index)
+                out = out[(div > 0.0) | ((sm > 0.0) & (sm != 1.0))].reset_index(drop=True)
+            return out
+
         sym, exch, _ = self._parse_symbol_and_exchange(symbol, exchange)
         should_use_pack = self.use_pack if use_pack is None else use_pack
         if should_use_pack:
             dos = self.dossier(sym)
             key = "actions_bse" if exch == "BSE" and "actions_bse" in dos else "actions"
             if key in dos:
-                df = dos[key].copy()
-                if "ExDate" in df.columns:
-                    df["ExDate"] = pd.to_datetime(df["ExDate"], errors="coerce")
-                return df
+                return _norm_ca(dos[key])
             if "actions_bse" in dos:
-                df = dos["actions_bse"].copy()
-                if "ExDate" in df.columns:
-                    df["ExDate"] = pd.to_datetime(df["ExDate"], errors="coerce")
-                return df
+                return _norm_ca(dos["actions_bse"])
 
         self._ensure_httpfs()
         if exch == "BSE":
@@ -1029,33 +1167,50 @@ class RemoteLakeClient:
             if not url:
                 return pd.DataFrame()
             bse_key = self._resolve_for_exchange(sym, "BSE")
-            return self._safe_query(
-                f"SELECT * FROM read_parquet('{url}') WHERE (CAST(scrip_code AS VARCHAR) = ? OR UPPER(short_name) = ?) ORDER BY ExDate ASC",
+            df = self._safe_query(
+                f"SELECT * FROM read_parquet('{url}') WHERE (CAST(scrip_code AS VARCHAR) = ? OR UPPER(short_name) = ?)",
                 [bse_key, sym],
             )
+            return _norm_ca(df)
         url = self._resolve_cdn_url(self._asset_url("actions", "nse_corporate_actions.parquet"))
         if not url:
             return pd.DataFrame()
+        aliases = self._all_aliases_for_symbol(sym, "NSE")
+        ph = ", ".join(["?"] * len(aliases))
         df = self._safe_query(
-            f"SELECT * FROM read_parquet('{url}') WHERE symbol = ? ORDER BY exDate ASC",
-            [self._resolve_for_exchange(sym, "NSE")],
+            f"SELECT * FROM read_parquet('{url}') WHERE symbol IN ({ph})",
+            aliases,
         )
-        if df.empty:
-            return df
-        if "ExDate_1" in df.columns and "ExDate" not in df.columns:
-            df["ExDate"] = pd.to_datetime(df["ExDate_1"], errors="coerce")
-        elif "ExDate" not in df.columns and "exDate" in df.columns:
-            df["ExDate"] = pd.to_datetime(df["exDate"], errors="coerce")
-        return df
+        return _norm_ca(df)
 
-    def index_history(self, index_name: str = "NIFTY 50") -> pd.DataFrame:
+    def index_history(
+        self,
+        index_name: str = "NIFTY 50",
+        start: str | date | None = None,
+        end: str | date | None = None,
+    ) -> pd.DataFrame:
         """Stream 30-year Nifty index OHLC, TRI, P/E, P/B, and DivYield over HTTPS."""
+        s_dt = _to_naive_timestamp(start) if start is not None else None
+        e_dt = _to_naive_timestamp(end) if end is not None else None
+        if s_dt is not None and e_dt is not None and s_dt > e_dt:
+            return pd.DataFrame()
         self._ensure_httpfs()
         url = self._resolve_cdn_url(self._asset_url("indices", "nifty_30y_ohlc_tri_pe.parquet"))
-        return self._safe_query(
+        if not url:
+            return pd.DataFrame()
+        df = self._safe_query(
             f"SELECT * FROM read_parquet('{url}') WHERE UPPER(IndexName) = ? ORDER BY Date ASC",
             [index_name.strip().upper()],
         )
+        if not df.empty and "Date" in df.columns and (s_dt is not None or e_dt is not None):
+            dts = pd.to_datetime(df["Date"]).dt.normalize()
+            mask = pd.Series(True, index=df.index)
+            if s_dt is not None:
+                mask &= dts >= s_dt
+            if e_dt is not None:
+                mask &= dts <= e_dt
+            df = df[mask].reset_index(drop=True)
+        return df
 
     def all_indices(self) -> pd.DataFrame:
         """Stream the 139-index master snapshot (`indices__all_indices_snapshot.parquet`) over HTTPS."""
@@ -1092,10 +1247,10 @@ class RemoteLakeClient:
                 return df.reset_index(drop=True)
         return pd.DataFrame()
 
-    def deals(self, symbol: str, use_pack: bool | None = None) -> pd.DataFrame:
-        """Stream Bulk & Block deals for a symbol over HTTPS."""
+    def deals(self, symbol: str | None = None, use_pack: bool | None = None) -> pd.DataFrame:
+        """Stream Bulk & Block deals for a symbol (or market-wide if None) over HTTPS."""
         should_use_pack = self.use_pack if use_pack is None else use_pack
-        if should_use_pack:
+        if symbol and should_use_pack:
             dos = self.dossier(symbol)
             if "deals" in dos:
                 return dos["deals"].copy()
@@ -1103,9 +1258,13 @@ class RemoteLakeClient:
         url = self._resolve_cdn_url(self._asset_url("deals", "bulk_block_deals.parquet"))
         if not url:
             return pd.DataFrame()
+        if symbol is None:
+            return self._safe_query(f"SELECT * FROM read_parquet('{url}') ORDER BY Date DESC")
+        aliases = self._all_aliases_for_symbol(symbol, "NSE")
+        ph = ", ".join(["?"] * len(aliases))
         return self._safe_query(
-            f"SELECT * FROM read_parquet('{url}') WHERE Symbol = ? ORDER BY Date DESC",
-            [self._clean_sym(symbol)],
+            f"SELECT * FROM read_parquet('{url}') WHERE Symbol IN ({ph}) ORDER BY Date DESC",
+            aliases,
         )
 
     def short_selling(self, symbol: str | None = None, use_pack: bool | None = None) -> pd.DataFrame:
@@ -1120,13 +1279,18 @@ class RemoteLakeClient:
         if not url:
             return pd.DataFrame()
         if symbol:
-            return self._safe_query(f"SELECT * FROM read_parquet('{url}') WHERE Symbol = ? ORDER BY Date DESC", [self._clean_sym(symbol)])
+            aliases = self._all_aliases_for_symbol(symbol, "NSE")
+            ph = ", ".join(["?"] * len(aliases))
+            return self._safe_query(
+                f"SELECT * FROM read_parquet('{url}') WHERE Symbol IN ({ph}) ORDER BY Date DESC",
+                aliases,
+            )
         return self._safe_query(f"SELECT * FROM read_parquet('{url}') ORDER BY Date DESC")
 
-    def insider_trades(self, symbol: str, use_pack: bool | None = None) -> pd.DataFrame:
-        """Stream SEBI PIT insider trading disclosures for a symbol over HTTPS."""
+    def insider_trades(self, symbol: str | None = None, use_pack: bool | None = None) -> pd.DataFrame:
+        """Stream SEBI PIT insider trading disclosures for a symbol (or market-wide if None) over HTTPS."""
         should_use_pack = self.use_pack if use_pack is None else use_pack
-        if should_use_pack:
+        if symbol and should_use_pack:
             dos = self.dossier(symbol)
             if "insider_trades" in dos:
                 return dos["insider_trades"].copy()
@@ -1134,9 +1298,13 @@ class RemoteLakeClient:
         url = self._resolve_cdn_url(self._asset_url("deals", "insider_trading_pit.parquet"))
         if not url:
             return pd.DataFrame()
+        if symbol is None:
+            return self._safe_query(f"SELECT * FROM read_parquet('{url}') ORDER BY date DESC")
+        aliases = self._all_aliases_for_symbol(symbol, "NSE")
+        ph = ", ".join(["?"] * len(aliases))
         return self._safe_query(
-            f"SELECT * FROM read_parquet('{url}') WHERE symbol = ? ORDER BY date DESC",
-            [self._clean_sym(symbol)],
+            f"SELECT * FROM read_parquet('{url}') WHERE symbol IN ({ph}) ORDER BY date DESC",
+            aliases,
         )
 
     def annual_reports(self, symbol: str, use_pack: bool | None = None) -> pd.DataFrame:
@@ -1150,15 +1318,17 @@ class RemoteLakeClient:
         url = self._resolve_cdn_url(self._asset_url("documents", "annual_reports.parquet"))
         if not url:
             return pd.DataFrame()
+        aliases = self._all_aliases_for_symbol(symbol, "NSE")
+        ph = ", ".join(["?"] * len(aliases))
         return self._safe_query(
-            f"SELECT * FROM read_parquet('{url}') WHERE Symbol = ? ORDER BY Year DESC",
-            [self._clean_sym(symbol)],
+            f"SELECT * FROM read_parquet('{url}') WHERE Symbol IN ({ph}) ORDER BY Year DESC",
+            aliases,
         )
 
-    def concalls(self, scrip_code_or_symbol: str, use_pack: bool | None = None) -> pd.DataFrame:
+    def concalls(self, scrip_code_or_symbol: str | None = None, use_pack: bool | None = None) -> pd.DataFrame:
         """Stream Concall Transcripts, Investor Presentations & Credit Ratings over HTTPS."""
         should_use_pack = self.use_pack if use_pack is None else use_pack
-        if should_use_pack:
+        if scrip_code_or_symbol and should_use_pack:
             dos = self.dossier(scrip_code_or_symbol)
             if "concalls" in dos:
                 return dos["concalls"].copy()
@@ -1166,36 +1336,124 @@ class RemoteLakeClient:
         url = self._resolve_cdn_url(self._asset_url("documents", "concalls_and_filings.parquet"))
         if not url:
             return pd.DataFrame()
+        if scrip_code_or_symbol is None:
+            return self._safe_query(f"SELECT * FROM read_parquet('{url}') ORDER BY FilingTimestamp DESC")
         q = str(scrip_code_or_symbol).strip()
         if q.isdigit():
             return self._safe_query(
-                f"SELECT * FROM read_parquet('{url}') WHERE ScripCode = ? ORDER BY FilingTimestamp DESC",
+                f"SELECT * FROM read_parquet('{url}') WHERE CAST(ScripCode AS VARCHAR) = ? ORDER BY FilingTimestamp DESC",
                 [q],
             )
+        bse_code = self._resolve_for_exchange(q, "BSE")
+        if bse_code.isdigit():
+            res = self._safe_query(
+                f"SELECT * FROM read_parquet('{url}') WHERE CAST(ScripCode AS VARCHAR) = ? ORDER BY FilingTimestamp DESC",
+                [bse_code],
+            )
+            if not res.empty:
+                return res
         return self._safe_query(
             f"SELECT * FROM read_parquet('{url}') WHERE UPPER(CompanyName) LIKE ? ORDER BY FilingTimestamp DESC",
             [f"%{self._clean_sym(q)}%"],
         )
 
-    def fii_dii_flows(self) -> pd.DataFrame:
+    def fii_dii_flows(
+        self,
+        start: str | date | None = None,
+        end: str | date | None = None,
+    ) -> pd.DataFrame:
         """Stream Cash Market FII/FPI and DII net inflows/outflows over HTTPS."""
+        s_dt = _to_naive_timestamp(start) if start is not None else None
+        e_dt = _to_naive_timestamp(end) if end is not None else None
+        if s_dt is not None and e_dt is not None and s_dt > e_dt:
+            return pd.DataFrame()
         self._ensure_httpfs()
         url = self._resolve_cdn_url(self._asset_url("flows", "cash_fii_dii_flows.parquet"))
-        return self._safe_query(f"SELECT * FROM read_parquet('{url}') ORDER BY Date DESC")
+        if not url:
+            return pd.DataFrame()
+        df = self._safe_query(f"SELECT * FROM read_parquet('{url}')")
+        if df.empty:
+            return df
+        # DuckDB renames case-insensitive duplicate `date`/`Date` columns to `Date_1`
+        if "Date_1" in df.columns and "Date" not in df.columns:
+            df = df.rename(columns={"Date_1": "Date"})
+        elif "Date" not in df.columns and "date" in df.columns:
+            df["Date"] = df["date"]
+        if "Date" in df.columns:
+            df["Date"] = pd.to_datetime(df["Date"], format="mixed", errors="coerce").dt.normalize()
+            if s_dt is not None:
+                df = df[df["Date"] >= s_dt]
+            if e_dt is not None:
+                df = df[df["Date"] <= e_dt]
+            sort_cols = [c for c in ("Date", "category") if c in df.columns]
+            ascending = [False, True][:len(sort_cols)]
+            df = df.sort_values(sort_cols, ascending=ascending).reset_index(drop=True)
+        return df
 
-    def participant_oi(self, year: int | None = None) -> pd.DataFrame:
+    def _participant_flow(
+        self,
+        prefix: str,
+        year: int | None = None,
+        start: str | date | None = None,
+        end: str | date | None = None,
+        client_type: str | None = None,
+    ) -> pd.DataFrame:
+        s_dt = _to_naive_timestamp(start) if start is not None else None
+        e_dt = _to_naive_timestamp(end) if end is not None else None
+        if s_dt is not None and e_dt is not None and s_dt > e_dt:
+            return pd.DataFrame()
+        self._ensure_httpfs()
+        if year is not None:
+            years = [year]
+        elif s_dt is not None or e_dt is not None:
+            s_yr = s_dt.year if s_dt is not None else 2012
+            e_yr = e_dt.year if e_dt is not None else pd.Timestamp.now().year
+            years = list(range(s_yr, e_yr + 1))
+        else:
+            years = [pd.Timestamp.now().year]
+        raw_urls = [self._asset_url("flows", f"{prefix}_{yr}.parquet") for yr in years]
+        urls = [u for u in self._resolve_cdn_urls_parallel(raw_urls) if u]
+        if not urls:
+            return pd.DataFrame()
+        url_sql = ", ".join(f"'{u}'" for u in urls)
+        if client_type:
+            df = self._safe_query(
+                f'SELECT * FROM read_parquet([{url_sql}]) WHERE UPPER(TRIM("Client Type")) = ? ORDER BY Date DESC, "Client Type"',
+                [client_type.strip().upper()],
+            )
+        else:
+            df = self._safe_query(f'SELECT * FROM read_parquet([{url_sql}]) ORDER BY Date DESC, "Client Type"')
+        if not df.empty and "Date" in df.columns and (s_dt is not None or e_dt is not None):
+            dts = pd.to_datetime(df["Date"]).dt.normalize()
+            mask = pd.Series(True, index=df.index)
+            if s_dt is not None:
+                mask &= dts >= s_dt
+            if e_dt is not None:
+                mask &= dts <= e_dt
+            df = df[mask].reset_index(drop=True)
+        return df
+
+    def participant_oi(
+        self,
+        year: int | None = None,
+        start: str | date | None = None,
+        end: str | date | None = None,
+        client_type: str | None = None,
+    ) -> pd.DataFrame:
         """Stream NSE F&O Participant Open Interest breakdown over HTTPS."""
-        self._ensure_httpfs()
-        yr = year or pd.Timestamp.now().year
-        url = self._resolve_cdn_url(self._asset_url("flows", f"fao_participant_oi_{yr}.parquet"))
-        return self._safe_query(f"SELECT * FROM read_parquet('{url}') ORDER BY Date DESC, \"Client Type\"")
+        return self._participant_flow("fao_participant_oi", year=year, start=start, end=end, client_type=client_type)
 
-    def participant_volume(self, year: int | None = None) -> pd.DataFrame:
+    def participant_volume(
+        self,
+        year: int | None = None,
+        start: str | date | None = None,
+        end: str | date | None = None,
+        client_type: str | None = None,
+    ) -> pd.DataFrame:
         """Stream NSE F&O Participant Trading Volume breakdown over HTTPS."""
-        self._ensure_httpfs()
-        yr = year or pd.Timestamp.now().year
-        url = self._resolve_cdn_url(self._asset_url("flows", f"fao_participant_vol_{yr}.parquet"))
-        return self._safe_query(f"SELECT * FROM read_parquet('{url}') ORDER BY Date DESC, \"Client Type\"")
+        return self._participant_flow("fao_participant_vol", year=year, start=start, end=end, client_type=client_type)
+
+    participant_vol = participant_volume
 
     def screener(self, sql_filter: str | None = None) -> pd.DataFrame:
         """
@@ -1234,7 +1492,79 @@ class RemoteLakeClient:
         """Stream the NSE ETF Master catalog (NIFTYBEES, GOLDBEES, LIQUIDBEES, etc.) over HTTPS."""
         self._ensure_httpfs()
         url = self._resolve_cdn_url(self._asset_url("universe", "nse_etf_master.parquet"))
+        if not url:
+            return pd.DataFrame()
         return self._safe_query(f"SELECT * FROM read_parquet('{url}')")
+
+    def symbol_changes(self) -> pd.DataFrame:
+        """Stream the historical NSE Symbol Rename table (`universe__nse_symbol_changes.parquet`) over HTTPS."""
+        self._ensure_httpfs()
+        url = self._resolve_cdn_url(self._asset_url("universe", "nse_symbol_changes.parquet"))
+        if not url:
+            return pd.DataFrame()
+        return self._safe_query(f"SELECT * FROM read_parquet('{url}')")
+
+    def market_universe(self) -> pd.DataFrame:
+        """Stream the NSE Pre-Open Market Universe (`universe__nse_market_universe.parquet`) over HTTPS."""
+        self._ensure_httpfs()
+        url = self._resolve_cdn_url(self._asset_url("universe", "nse_market_universe.parquet"))
+        if not url:
+            return pd.DataFrame()
+        return self._safe_query(f"SELECT * FROM read_parquet('{url}')")
+
+    def sme_stocks(self) -> pd.DataFrame:
+        """Stream the NSE SME Emerge Master catalog (`universe__nse_sme_master.parquet`) over HTTPS."""
+        self._ensure_httpfs()
+        url = self._resolve_cdn_url(self._asset_url("universe", "nse_sme_master.parquet"))
+        if not url:
+            return pd.DataFrame()
+        return self._safe_query(f"SELECT * FROM read_parquet('{url}')")
+
+    def delisted_stocks(self) -> pd.DataFrame:
+        """Stream the NSE Delisted Securities archive (`universe__nse_delisted_master.parquet`) over HTTPS."""
+        self._ensure_httpfs()
+        url = self._resolve_cdn_url(self._asset_url("universe", "nse_delisted_master.parquet"))
+        if not url:
+            return pd.DataFrame()
+        return self._safe_query(f"SELECT * FROM read_parquet('{url}')")
+
+    def mutual_funds(
+        self,
+        search: str | None = None,
+        category: str | None = None,
+        amc: str | None = None,
+    ) -> pd.DataFrame:
+        """Search or list active AMFI Mutual Fund schemes (latest NAV, SchemeCode, SchemeName, AMC, Category, ISIN)."""
+        if self._mf_latest_cache is None:
+            self._ensure_httpfs()
+            cur_yr = pd.Timestamp.now().year
+            url = self._resolve_cdn_url(self._asset_url("mutual_funds", f"amfi_nav_{cur_yr}.parquet"))
+            if not url:
+                url = self._resolve_cdn_url(self._asset_url("mutual_funds", f"amfi_nav_{cur_yr - 1}.parquet"))
+            if not url:
+                return pd.DataFrame()
+            self._mf_latest_cache = self._safe_query(
+                f"""
+                SELECT * EXCLUDE (_rn) FROM (
+                    SELECT *, ROW_NUMBER() OVER (PARTITION BY SchemeCode ORDER BY Date DESC) AS _rn
+                    FROM read_parquet('{url}')
+                ) WHERE _rn = 1
+                """
+            )
+        df = self._mf_latest_cache.copy()
+        if df.empty:
+            return df
+        if search:
+            q = search.strip()
+            mask = df["SchemeName"].astype(str).str.contains(q, case=False, na=False)
+            if "ISINGrowth" in df.columns:
+                mask = mask | (df["ISINGrowth"].astype(str).str.upper() == q.upper())
+            df = df[mask]
+        if category and "Category" in df.columns:
+            df = df[df["Category"].astype(str).str.contains(category.strip(), case=False, na=False)]
+        if amc and "AMC" in df.columns:
+            df = df[df["AMC"].astype(str).str.contains(amc.strip(), case=False, na=False)]
+        return df.reset_index(drop=True)
 
     def mutual_fund(self, scheme_code: int | str, start_year: int = 2020, end_year: int | None = None) -> pd.DataFrame:
         """Stream historical AMFI Mutual Fund NAV series by scheme code over HTTPS."""
@@ -1262,12 +1592,12 @@ class RemoteLakeClient:
         if idx_df.empty or "Date" not in idx_df.columns:
             return pd.DatetimeIndex([])
         dts = pd.to_datetime(idx_df["Date"]).dt.normalize()
-        if start:
-            dts = dts[dts >= pd.Timestamp(start)]
-        if end:
-            dts = dts[dts <= pd.Timestamp(end)]
+        if start is not None:
+            dts = dts[dts >= _to_naive_timestamp(start)]
+        if end is not None:
+            dts = dts[dts <= _to_naive_timestamp(end)]
         idx = pd.DatetimeIndex(dts.unique()).sort_values()
-        return idx if include_weekends else idx[idx.weekday < 5]
+        return idx if include_weekends else idx[idx.day_of_week < 5]
 
     def _get_latest_fo_date(self, exch: str, yr: int, fo_cdn_url: str) -> str | None:
         """Resolve the latest trading date in `{exch}_fo_{yr}.parquet` once per session."""
@@ -1303,14 +1633,21 @@ class RemoteLakeClient:
         trade_date: str | date | None = None,
         exchange: str | None = None,
         use_pack: bool | None = None,
+        expiry: str | date | None = None,
     ) -> pd.DataFrame:
         """Stream an EOD Option Chain from Dossier Pack (~0ms warm) or DuckDB httpfs."""
+        def _filter_expiry(frame: pd.DataFrame) -> pd.DataFrame:
+            if expiry is None or frame.empty or "ExpiryDate" not in frame.columns:
+                return frame
+            exp_dt = _to_naive_timestamp(expiry)
+            return frame[pd.to_datetime(frame["ExpiryDate"], errors="coerce").dt.normalize() == exp_dt].reset_index(drop=True)
+
         sym, exch_code, _ = self._parse_symbol_and_exchange(symbol, exchange)
         should_use_pack = self.use_pack if use_pack is None else use_pack
         if should_use_pack and trade_date is None:
             dos = self.dossier(sym)
             if "option_chain" in dos and not dos["option_chain"].empty:
-                return dos["option_chain"].copy()
+                return _filter_expiry(dos["option_chain"].copy())
 
         self._ensure_httpfs()
         exch = "bse" if (sym in ("SENSEX", "BANKEX") or exch_code == "BSE") else "nse"
@@ -1327,15 +1664,15 @@ class RemoteLakeClient:
                     [sym],
                 )
                 if not res.empty:
-                    return res
+                    return _filter_expiry(res)
 
         url = self._resolve_cdn_url(self._asset_url("derivatives", f"{exch}_fo_{yr}.parquet"))
         if not url:
             return pd.DataFrame()
 
-        target_dt = str(trade_date) if trade_date else self._get_latest_fo_date(exch, yr, url)
+        target_dt = _to_naive_timestamp(trade_date).strftime("%Y-%m-%d") if trade_date else self._get_latest_fo_date(exch, yr, url)
         if target_dt:
-            return self._safe_query(
+            res = self._safe_query(
                 f"""SELECT * FROM read_parquet('{url}')
                 WHERE Symbol = ?
                   AND Date >= CAST(? AS TIMESTAMP)
@@ -1343,10 +1680,12 @@ class RemoteLakeClient:
                 ORDER BY ExpiryDate, StrikePrice, OptionType""",
                 [sym, target_dt, target_dt],
             )
-        return self._safe_query(
+            return _filter_expiry(res)
+        res = self._safe_query(
             f"SELECT * FROM read_parquet('{url}') WHERE Symbol = ? ORDER BY Date, ExpiryDate, StrikePrice",
             [sym],
         )
+        return _filter_expiry(res)
 
     def panel(
         self,
@@ -1370,23 +1709,32 @@ class RemoteLakeClient:
         contract: int = 1,
         start_year: int = 2024,
         end_year: int = 2026,
+        exchange: str | None = None,
     ) -> pd.DataFrame:
         """Stream continuous front-month (1) or next-month (2) futures over HTTPS."""
+        if start_year > end_year:
+            return pd.DataFrame()
         self._ensure_httpfs()
-        raw_urls = [self._asset_url("derivatives", f"nse_fo_{yr}.parquet") for yr in range(start_year, end_year + 1)]
-        urls = self._resolve_cdn_urls_parallel(raw_urls)
+        sym, exch_code, _ = self._parse_symbol_and_exchange(symbol, exchange)
+        exch = "bse" if (sym in ("SENSEX", "BANKEX") or exch_code == "BSE") else "nse"
+        raw_urls = [self._asset_url("derivatives", f"{exch}_fo_{yr}.parquet") for yr in range(start_year, end_year + 1)]
+        urls = [u for u in self._resolve_cdn_urls_parallel(raw_urls) if u]
+        if not urls:
+            return pd.DataFrame()
         url_sql = ", ".join(f"'{u}'" for u in urls)
+        aliases = self._fo_aliases(sym)
+        ph = ", ".join(["?"] * len(aliases))
         return self._safe_query(
             f"""
             WITH active_fut AS (
                 SELECT *,
                     ROW_NUMBER() OVER (PARTITION BY CAST(Date AS DATE) ORDER BY CAST(ExpiryDate AS DATE) ASC) AS rk
                 FROM read_parquet([{url_sql}])
-                WHERE Symbol = ? AND OptionType = 'XX' AND CAST(ExpiryDate AS DATE) >= CAST(Date AS DATE)
+                WHERE Symbol IN ({ph}) AND OptionType = 'XX' AND CAST(ExpiryDate AS DATE) >= CAST(Date AS DATE)
             )
             SELECT * EXCLUDE (rk) FROM active_fut WHERE rk = ? ORDER BY Date ASC
             """,
-            [symbol.strip().upper(), contract],
+            [*aliases, contract],
         )
 
     def sql(self, query: str, params: list[Any] | None = None) -> pd.DataFrame:
@@ -1406,8 +1754,18 @@ class RemoteLakeClient:
 
     def info(self, symbol: str) -> dict[str, Any]:
         """Return summary dict combining SecurityIdentity metadata, technicals, and valuation."""
-        sym = symbol.strip().upper()
-        out: dict[str, Any] = {"symbol": sym}
+        clean = self._clean_sym(symbol)
+        sym = self._resolve_for_exchange(clean, "NSE") if self.use_pack else clean
+        idx_data = self._load_ticker_index("NSE") if self.use_pack else None
+        meta = (idx_data or {}).get("tickers", {}).get(sym, {}).get("meta", {})
+        out: dict[str, Any] = {
+            "symbol": sym,
+            "bseCode": meta.get("bse_code"),
+            "isin": meta.get("isin"),
+            "longName": meta.get("company_name") or meta.get("name") or sym,
+            "industry": meta.get("industry"),
+            "faceValue": meta.get("face_value"),
+        }
         try:
             row = self._screener_row_for_symbol(sym)
             if row is not None:
@@ -1438,10 +1796,19 @@ class RemoteLakeClient:
         """Return upcoming Board Meetings over HTTPS."""
         self._ensure_httpfs()
         url = self._resolve_cdn_url(self._asset_url("actions", "upcoming_board_meetings.parquet"))
+        if not url:
+            return pd.DataFrame()
         if symbol:
+            aliases = self._all_aliases_for_symbol(symbol, "NSE")
+            if len(aliases) == 1:
+                return self._safe_query(
+                    f"SELECT * FROM read_parquet('{url}') WHERE Symbol = ?",
+                    aliases,
+                )
+            ph = ", ".join(["?"] * len(aliases))
             return self._safe_query(
-                f"SELECT * FROM read_parquet('{url}') WHERE Symbol = ?",
-                [symbol.strip().upper()],
+                f"SELECT * FROM read_parquet('{url}') WHERE Symbol IN ({ph})",
+                aliases,
             )
         return self._safe_query(f"SELECT * FROM read_parquet('{url}')")
 
@@ -1449,6 +1816,8 @@ class RemoteLakeClient:
         """Return current F&O security ban list over HTTPS."""
         self._ensure_httpfs()
         url = self._resolve_cdn_url(self._asset_url("derivatives", "fo_ban_list.parquet"))
+        if not url:
+            return pd.DataFrame()
         return self._safe_query(f"SELECT * FROM read_parquet('{url}')")
 
     def income_stmt(self, symbol: str, period_type: str = "Quarterly") -> pd.DataFrame:
@@ -1615,7 +1984,22 @@ class RemoteLakeClient:
         flows_df = self.fii_dii_flows()
         deliv = self.delivery_anomalies(symbols=target_syms, lookback_sessions=lookback_sessions)
         liq = self.liquidity_limits(positions=pos_list, lookback_sessions=lookback_sessions)
-        return build_ai_context_india(flows_df=flows_df, delivery_payload=deliv, liquidity_payload=liq)
+        try:
+            poi_df = self.participant_oi()
+        except Exception:
+            poi_df = pd.DataFrame()
+        try:
+            bans_df = self.fo_ban_list()
+            ban_syms = bans_df["Symbol"].dropna().astype(str).tolist() if not bans_df.empty and "Symbol" in bans_df.columns else []
+        except Exception:
+            ban_syms = []
+        return build_ai_context_india(
+            flows_df=flows_df,
+            delivery_payload=deliv,
+            liquidity_payload=liq,
+            participant_oi_df=poi_df,
+            fo_ban_symbols=ban_syms,
+        )
 
 
 # Alias for compatibility with UnifiedLakeEngine naming convention

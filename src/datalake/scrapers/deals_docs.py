@@ -3,6 +3,8 @@ from __future__ import annotations
 import io
 import logging
 from datetime import date, timedelta
+
+import numpy as np
 import pandas as pd
 
 from datalake.config import LakeConfig, today_ist
@@ -54,9 +56,10 @@ def _normalize_deals_frame(df: pd.DataFrame, deal_type: str, exchange: str = "NS
 
     for num_col in ("Quantity Traded", "Trade Price / Wght. Avg. Price"):
         if num_col in out.columns:
-            out[num_col] = pd.to_numeric(
+            s = pd.to_numeric(
                 out[num_col].astype(str).str.replace(",", "").str.strip(), errors="coerce"
-            )
+            ).replace([np.inf, -np.inf], np.nan)
+            out[num_col] = s.where(s >= 0, np.nan)
 
     for str_col in ("Symbol", "Security Name", "Client Name", "Buy/Sell", "Remarks"):
         if str_col in out.columns:
@@ -167,15 +170,33 @@ class DealsAndDocumentsScraper:
         if df.empty:
             return
         df.columns = [str(c).lstrip("\ufeff").strip() for c in df.columns]
-        col_map = {"SD_DATE": "Date", "SD_SYMBOL": "Symbol", "Symbol Name": "Symbol", "SD_QTY": "Quantity", "Quantity Traded": "Quantity"}
+        col_map = {
+            "Trade Date": "Date",
+            "SD_DATE": "Date",
+            "SD_SYMBOL": "Symbol",
+            "Symbol Name": "Symbol",
+            "SD_QTY": "Quantity",
+            "Quantity Traded": "Quantity",
+        }
         df = df.rename(columns={k: v for k, v in col_map.items() if k in df.columns})
+        df = df.loc[:, ~df.columns.duplicated()].copy()
         if "Symbol" not in df.columns:
             return
         df = df[~df["Symbol"].astype(str).str.upper().str.contains("NO RECORDS")].copy()
+        df["Symbol"] = df["Symbol"].astype(str).str.strip()
+        if "Security Name" in df.columns:
+            df["Security Name"] = df["Security Name"].astype(str).str.strip()
+        if "Quantity" in df.columns:
+            q = pd.to_numeric(
+                df["Quantity"].astype(str).str.replace(",", "").str.strip(), errors="coerce"
+            ).replace([np.inf, -np.inf], np.nan)
+            df["Quantity"] = q.where(q >= 0, np.nan)
         if df.empty:
             return
         if "Date" in df.columns:
-            df["Date"] = pd.to_datetime(df["Date"].astype(str).str.strip(), format="mixed", dayfirst=True, errors="coerce").fillna(pd.Timestamp(d))
+            df["Date"] = pd.to_datetime(
+                df["Date"].astype(str).str.strip(), format="mixed", dayfirst=True, errors="coerce"
+            ).fillna(pd.Timestamp(d))
         else:
             df["Date"] = pd.Timestamp(d)
         target = self.cfg.root_dir / "deals" / "short_selling.parquet"
@@ -268,13 +289,18 @@ class DealsAndDocumentsScraper:
             df = pd.DataFrame(payload)
             if df.empty or "date" not in df.columns:
                 return
-            df["Date"] = pd.to_datetime(df["date"], format="%d-%b-%Y", errors="coerce")
+            parsed_dt = pd.to_datetime(df["date"].astype(str).str.strip(), format="%d-%b-%Y", errors="coerce")
+            if parsed_dt.isna().all():
+                parsed_dt = pd.to_datetime(df["date"].astype(str).str.strip(), format="mixed", dayfirst=True, errors="coerce")
+            df["Date"] = parsed_dt
             df = df.dropna(subset=["Date"])
             if df.empty:
                 return
             for col in ("buyValue", "sellValue", "netValue"):
                 if col in df.columns:
-                    df[col] = pd.to_numeric(df[col], errors="coerce")
+                    df[col] = pd.to_numeric(
+                        df[col].astype(str).str.replace(",", "").str.strip(), errors="coerce"
+                    ).replace([np.inf, -np.inf], np.nan)
             target = self.cfg.root_dir / "flows" / "cash_fii_dii_flows.parquet"
             upsert_parquet_partition(df, target, dedup_cols=["Date", "category"], sort_cols=["Date", "category"])
             self.state.record("cash_fii_dii", today_ist().isoformat(), "OK", len(df), resp.content, url)

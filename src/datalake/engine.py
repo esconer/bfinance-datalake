@@ -25,6 +25,14 @@ def _escape_sql_literal(value: str | int) -> str:
     return str(value).strip().upper().replace("'", "''")
 
 
+def _to_naive_timestamp(value: str | date | pd.Timestamp) -> pd.Timestamp:
+    """Convert string, date, or tz-aware/naive Timestamp to a tz-naive normalized Timestamp."""
+    ts = pd.Timestamp(value)
+    if ts.tzinfo is not None:
+        ts = ts.tz_localize(None)
+    return ts.normalize()
+
+
 @dataclass(frozen=True)
 class SecurityIdentity:
     """Unified crosswalk identity linking NSE Symbol, BSE ScripCode, ISIN, and historical rename aliases."""
@@ -385,7 +393,10 @@ class UnifiedLakeEngine:
                 if col not in df.columns:
                     continue
                 if op == "==":
-                    df = df[df[col].astype(str).str.strip() == str(val)]
+                    if isinstance(val, (pd.Timestamp, date)):
+                        df = df[pd.to_datetime(df[col], errors="coerce").dt.normalize() == _to_naive_timestamp(val)]
+                    else:
+                        df = df[df[col].astype(str).str.strip() == str(val)]
                 elif op == "in":
                     df = df[df[col].astype(str).str.strip().isin({str(v) for v in val})]
         return df
@@ -500,8 +511,10 @@ class UnifiedLakeEngine:
         Fetch daily OHLCV + Delivery + Dividends + Stock Splits + Adj Close across 1995..2026
         in milliseconds (automatically stitching symbol renames like INFOSYSTCH -> INFY).
         """
-        e_dt = pd.Timestamp(end).normalize() if end else pd.Timestamp.now().normalize()
-        s_dt = pd.Timestamp(start).normalize() if start else self._resolve_period_start(period, e_dt)
+        e_dt = _to_naive_timestamp(end) if end is not None else pd.Timestamp.now().normalize()
+        s_dt = _to_naive_timestamp(start) if start is not None else self._resolve_period_start(period, e_dt)
+        if start is not None and end is not None and s_dt > e_dt:
+            return pd.DataFrame()
         ident, exch = self._infer_exchange(query, exchange)
         load_end_yr = max(e_dt.year, pd.Timestamp.now().year)
         load_start_yr = s_dt.year if start else max(1990, s_dt.year - 1)
@@ -556,8 +569,10 @@ class UnifiedLakeEngine:
         else:
             exch = exchange.strip().upper()
 
-        e_dt = pd.Timestamp(end).normalize() if end else pd.Timestamp.now().normalize()
-        s_dt = pd.Timestamp(start).normalize() if start else self._resolve_period_start(period, e_dt)
+        e_dt = _to_naive_timestamp(end) if end is not None else pd.Timestamp.now().normalize()
+        s_dt = _to_naive_timestamp(start) if start is not None else self._resolve_period_start(period, e_dt)
+        if start is not None and end is not None and s_dt > e_dt:
+            return {}
         load_end_yr = max(e_dt.year, pd.Timestamp.now().year)
         prefix = "nse_cm_" if exch == "NSE" else "bse_cm_"
         eq_dir = self.root / "equities"
@@ -862,11 +877,11 @@ class UnifiedLakeEngine:
 
         if df.empty:
             return df
-        df["Date"] = pd.to_datetime(df["Date"])
-        if start:
-            df = df[df["Date"] >= pd.Timestamp(start)]
-        if end:
-            df = df[df["Date"] <= pd.Timestamp(end)]
+        df["Date"] = pd.to_datetime(df["Date"]).dt.normalize()
+        if start is not None:
+            df = df[df["Date"] >= _to_naive_timestamp(start)]
+        if end is not None:
+            df = df[df["Date"] <= _to_naive_timestamp(end)]
         return df.sort_values("Date").drop_duplicates(subset=["Date"], keep="first").reset_index(drop=True)
 
     def all_indices(self) -> pd.DataFrame:
@@ -932,7 +947,7 @@ class UnifiedLakeEngine:
         idx_df = self.index_history("NIFTY 50", start=start, end=end)
         if not idx_df.empty and "Date" in idx_df.columns:
             dts = pd.DatetimeIndex(pd.to_datetime(idx_df["Date"]).dt.normalize().unique()).sort_values()
-            return dts if include_weekends else dts[dts.weekday < 5]
+            return dts if include_weekends else dts[dts.day_of_week < 5]
         return pd.DatetimeIndex([])
 
     def info(self, query: str | int) -> dict[str, Any]:
@@ -999,10 +1014,10 @@ class UnifiedLakeEngine:
             return pd.DataFrame()
 
         df["Date"] = pd.to_datetime(df["Date"]).dt.normalize()
-        if start:
-            df = df[df["Date"] >= pd.Timestamp(start)]
-        if end:
-            df = df[df["Date"] <= pd.Timestamp(end)]
+        if start is not None:
+            df = df[df["Date"] >= _to_naive_timestamp(start)]
+        if end is not None:
+            df = df[df["Date"] <= _to_naive_timestamp(end)]
 
         # Prefer TRI where available, falling back to Close
         df["_Val"] = df["TRI"].where(df["TRI"].notna(), df["Close"]) if "TRI" in df.columns else df["Close"]
@@ -1524,12 +1539,13 @@ class UnifiedLakeEngine:
         df = read_table_safe(p)
         if df.empty or "Date" not in df.columns:
             return df
-        df["Date"] = pd.to_datetime(df["Date"])
-        if start:
-            df = df[df["Date"] >= pd.Timestamp(start)]
-        if end:
-            df = df[df["Date"] <= pd.Timestamp(end)]
-        return df.sort_values(["Date", "category"]).reset_index(drop=True)
+        df["Date"] = pd.to_datetime(df["Date"]).dt.normalize()
+        if start is not None:
+            df = df[df["Date"] >= _to_naive_timestamp(start)]
+        if end is not None:
+            df = df[df["Date"] <= _to_naive_timestamp(end)]
+        sort_cols = [c for c in ("Date", "category") if c in df.columns]
+        return df.sort_values(sort_cols).reset_index(drop=True) if sort_cols else df.reset_index(drop=True)
 
     def participant_oi(
         self,
@@ -1541,8 +1557,12 @@ class UnifiedLakeEngine:
         fl_dir = self.root / "flows"
         if not fl_dir.exists():
             return pd.DataFrame()
-        s_yr = pd.Timestamp(start).year if start else 2012
-        e_yr = pd.Timestamp(end).year if end else pd.Timestamp.now().year
+        s_dt = _to_naive_timestamp(start) if start is not None else None
+        e_dt = _to_naive_timestamp(end) if end is not None else None
+        if s_dt is not None and e_dt is not None and s_dt > e_dt:
+            return pd.DataFrame()
+        s_yr = s_dt.year if s_dt is not None else 2012
+        e_yr = e_dt.year if e_dt is not None else pd.Timestamp.now().year
         frames = []
         for yr in range(s_yr, e_yr + 1):
             p = fl_dir / f"fao_participant_oi_{yr}.parquet"
@@ -1552,16 +1572,20 @@ class UnifiedLakeEngine:
                     if client_type
                     else read_table_safe(p)
                 )
+                if client_type and sub.empty:
+                    full_sub = read_table_safe(p)
+                    if not full_sub.empty and "Client Type" in full_sub.columns:
+                        sub = full_sub[full_sub["Client Type"].astype(str).str.strip().str.upper() == client_type.strip().upper()]
                 if not sub.empty:
                     frames.append(sub)
         if not frames:
             return pd.DataFrame()
         df = pd.concat(frames, ignore_index=True)
-        df["Date"] = pd.to_datetime(df["Date"])
-        if start:
-            df = df[df["Date"] >= pd.Timestamp(start)]
-        if end:
-            df = df[df["Date"] <= pd.Timestamp(end)]
+        df["Date"] = pd.to_datetime(df["Date"]).dt.normalize()
+        if s_dt is not None:
+            df = df[df["Date"] >= s_dt]
+        if e_dt is not None:
+            df = df[df["Date"] <= e_dt]
         return df.sort_values(["Date", "Client Type"]).reset_index(drop=True)
 
     def participant_vol(
@@ -1574,8 +1598,12 @@ class UnifiedLakeEngine:
         fl_dir = self.root / "flows"
         if not fl_dir.exists():
             return pd.DataFrame()
-        s_yr = pd.Timestamp(start).year if start else 2012
-        e_yr = pd.Timestamp(end).year if end else pd.Timestamp.now().year
+        s_dt = _to_naive_timestamp(start) if start is not None else None
+        e_dt = _to_naive_timestamp(end) if end is not None else None
+        if s_dt is not None and e_dt is not None and s_dt > e_dt:
+            return pd.DataFrame()
+        s_yr = s_dt.year if s_dt is not None else 2012
+        e_yr = e_dt.year if e_dt is not None else pd.Timestamp.now().year
         frames = []
         for yr in range(s_yr, e_yr + 1):
             p = fl_dir / f"fao_participant_vol_{yr}.parquet"
@@ -1585,17 +1613,23 @@ class UnifiedLakeEngine:
                     if client_type
                     else read_table_safe(p)
                 )
+                if client_type and sub.empty:
+                    full_sub = read_table_safe(p)
+                    if not full_sub.empty and "Client Type" in full_sub.columns:
+                        sub = full_sub[full_sub["Client Type"].astype(str).str.strip().str.upper() == client_type.strip().upper()]
                 if not sub.empty:
                     frames.append(sub)
         if not frames:
             return pd.DataFrame()
         df = pd.concat(frames, ignore_index=True)
-        df["Date"] = pd.to_datetime(df["Date"])
-        if start:
-            df = df[df["Date"] >= pd.Timestamp(start)]
-        if end:
-            df = df[df["Date"] <= pd.Timestamp(end)]
+        df["Date"] = pd.to_datetime(df["Date"]).dt.normalize()
+        if s_dt is not None:
+            df = df[df["Date"] >= s_dt]
+        if e_dt is not None:
+            df = df[df["Date"] <= e_dt]
         return df.sort_values(["Date", "Client Type"]).reset_index(drop=True)
+
+    participant_volume = participant_vol
 
     def panel(
         self,
@@ -1645,8 +1679,8 @@ class UnifiedLakeEngine:
         Stitches active futures contracts (FUTIDX / FUTSTK / IDF / STF) into a continuous
         time-series (1=Near Month, 2=Next Month) ordered by nearest unexpired ExpiryDate.
         """
-        sym = symbol.strip().upper()
-        exch = exchange.lower()
+        sym, tag_exch = self._strip_exchange_tag(symbol)
+        exch = (exchange or tag_exch or ("BSE" if sym in ("SENSEX", "BANKEX") else "NSE")).lower()
         fo_dir = self.root / "derivatives"
         if not fo_dir.exists():
             return pd.DataFrame()
@@ -1666,8 +1700,10 @@ class UnifiedLakeEngine:
             except Exception:
                 fo_aliases = [sym]
 
-        s_dt = pd.Timestamp(start) if start else pd.Timestamp("2000-06-12")
-        e_dt = pd.Timestamp(end) if end else pd.Timestamp.now().normalize()
+        s_dt = _to_naive_timestamp(start) if start is not None else pd.Timestamp("2000-06-12")
+        e_dt = _to_naive_timestamp(end) if end is not None else pd.Timestamp.now().normalize()
+        if s_dt > e_dt:
+            return pd.DataFrame()
 
         if HAS_DUCKDB and duckdb is not None:
             view = "fo_nse" if exch == "nse" else "fo_bse"
@@ -1721,8 +1757,12 @@ class UnifiedLakeEngine:
         mf_dir = self.root / "mutual_funds"
         if not mf_dir.exists():
             return pd.DataFrame()
-        s_yr = pd.Timestamp(start).year if start else 2006
-        e_yr = pd.Timestamp(end).year if end else pd.Timestamp.now().year
+        s_dt = _to_naive_timestamp(start) if start is not None else None
+        e_dt = _to_naive_timestamp(end) if end is not None else None
+        if s_dt is not None and e_dt is not None and s_dt > e_dt:
+            return pd.DataFrame()
+        s_yr = s_dt.year if s_dt is not None else 2006
+        e_yr = e_dt.year if e_dt is not None else pd.Timestamp.now().year
         code_int = int(scheme_code) if str(scheme_code).isdigit() else scheme_code
 
         frames = []
@@ -1735,11 +1775,11 @@ class UnifiedLakeEngine:
         if not frames:
             return pd.DataFrame()
         df = pd.concat(frames, ignore_index=True)
-        df["Date"] = pd.to_datetime(df["Date"])
-        if start:
-            df = df[df["Date"] >= pd.Timestamp(start)]
-        if end:
-            df = df[df["Date"] <= pd.Timestamp(end)]
+        df["Date"] = pd.to_datetime(df["Date"]).dt.normalize()
+        if s_dt is not None:
+            df = df[df["Date"] >= s_dt]
+        if e_dt is not None:
+            df = df[df["Date"] <= e_dt]
         return df.sort_values("Date").drop_duplicates(subset=["Date"]).reset_index(drop=True)
 
     def mutual_funds(
@@ -1825,7 +1865,7 @@ class UnifiedLakeEngine:
         if ident.bse_code:
             return self._read_filtered_parquet(p, filters=[("ScripCode", "==", ident.bse_code)])
         df = read_table_safe(p)
-        if df.empty or "CompanyName" not in df.columns or not ident.company_name:
+        if df.empty or "CompanyName" not in df.columns:
             return pd.DataFrame()
         return df[df["CompanyName"].astype(str).str.contains(ident.symbol, case=False, na=False)].reset_index(drop=True)
 

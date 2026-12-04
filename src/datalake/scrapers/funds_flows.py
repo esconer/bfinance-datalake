@@ -7,6 +7,7 @@ import math
 import re
 from datetime import date, timedelta
 
+import numpy as np
 import pandas as pd
 
 from datalake.config import LakeConfig, today_ist
@@ -102,7 +103,7 @@ class FundsAndFlowsScraper:
                 sdf["Date"] = pd.to_datetime(sdf["date"], format="%d-%m-%Y", errors="coerce")
                 sdf["NAV"] = pd.to_numeric(sdf["nav"], errors="coerce")
                 sdf = sdf.dropna(subset=["Date", "NAV"])
-                sdf = sdf[sdf["NAV"] > 0.0].copy()
+                sdf = sdf[np.isfinite(sdf["NAV"]) & (sdf["NAV"] > 0.0)].copy()
                 if year_filter is not None:
                     sdf = sdf[sdf["Date"].dt.year == year_filter].copy()
                 if sdf.empty:
@@ -310,6 +311,9 @@ class FundsAndFlowsScraper:
                         header_idx = next((i for i, ln in enumerate(lines) if "Client Type" in ln), 0)
                         df = pd.read_csv(io.StringIO("\n".join(lines[header_idx:])), on_bad_lines="skip")
                         df.columns = [c.strip() for c in df.columns]
+                        df = df.loc[:, [c for c in df.columns if not (c.startswith("Unnamed:") and df[c].isna().all())]]
+                        if "Client Type" not in df.columns:
+                            return d, None, None, url, None
                         df = df[df["Client Type"].astype(str).str.strip().isin(["Client", "DII", "FII", "Pro"])].copy()
                         df["Client Type"] = df["Client Type"].astype(str).str.strip()
                         for col in df.columns:
@@ -317,7 +321,7 @@ class FundsAndFlowsScraper:
                                 df[col] = pd.to_numeric(
                                     df[col].astype(str).str.replace(",", "").str.strip().replace("-", pd.NA),
                                     errors="coerce",
-                                )
+                                ).replace([np.inf, -np.inf], np.nan)
                         df["Date"] = pd.Timestamp(d)
                         return d, df, resp.content, url, None
                     except Exception as exc:

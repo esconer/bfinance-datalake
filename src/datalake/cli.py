@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import sys
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -48,7 +49,7 @@ async def _resolve_published_eod_end(http: ResilientHTTPClient, requested_end: d
                 return today
             logger.info("NSE EOD Bhavcopy for %s is not published yet (~18:30 IST); clamping EOD target to %s.", today, today - timedelta(days=1))
             return today - timedelta(days=1)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         logger.debug("Publication check skipped: %s", exc)
     if now_ist().hour < 18:
         return today - timedelta(days=1)
@@ -203,14 +204,14 @@ async def run_xbrl_sync(
             try:
                 await xbrl.sync_symbol_financials_nse(sym)
                 await xbrl.sync_symbol_shareholding_nse(sym)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 logger.warning("[XBRL CLI] Failed symbol %s: %s", sym, exc)
         if bse_scrips:
             for idx_s, scrip in enumerate(bse_scrips):
                 matched_sym = symbols[idx_s] if idx_s < len(symbols) else None
                 try:
                     await xbrl.sync_bse_shareholding(scrip, symbol=matched_sym)
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001
                     logger.warning("[XBRL CLI] Failed BSE scrip %s: %s", scrip, exc)
             await dd.sync_annual_reports_bse(bse_scrips, symbols=symbols)
 
@@ -252,7 +253,7 @@ def print_status(cfg: LakeConfig) -> None:
     print("-" * 105)
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="datalake", description="Complete Automated Indian Financial Data Lake")
     parser.add_argument("--data-dir", default="./data", help="Root directory for Parquet & SQLite state")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -292,7 +293,8 @@ def main() -> None:
     p_sc.add_argument("--limit", type=int, default=None)
 
     # 6. doctor
-    sub.add_parser("doctor", help="Verify Parquet integrity, purge truncated days, and reconcile state.db")
+    p_doc_cmd = sub.add_parser("doctor", help="Verify Parquet integrity, purge truncated days, and reconcile state.db")
+    p_doc_cmd.add_argument("--strict", action="store_true", help="Exit non-zero if data quality audit flags VWAP anomalies or likely missing corporate actions")
 
     # 7. status
     sub.add_parser("status", help="Show watermark & row counts across all datasets")
@@ -314,6 +316,7 @@ def main() -> None:
     p_stg = sub.add_parser("stage-release", help="Optimize Parquet layout, build manifest.json, and stage assets")
     p_stg.add_argument("--staging-dir", default="/tmp/release_assets", help="Output folder for flat release assets")
     p_stg.add_argument("--prev-manifest", default=None, help="Optional previous manifest.json to stage only changed files")
+    p_stg.add_argument("--tag", default="datalake-latest", help="Release tag (default: datalake-latest)")
     p_stg.add_argument("--strict", action="store_true", help="Fail release staging if LakeDoctor flags VWAP anomalies or likely missing corporate actions")
 
     # 10. prune-release (Used by GitHub Actions after gh release upload)
@@ -321,12 +324,17 @@ def main() -> None:
     p_prn.add_argument("--tag", default="datalake-latest", help="Release tag (default: datalake-latest)")
     p_prn.add_argument("--staging-dir", default=None, help="Optional staging folder to inspect whether archive is split")
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     cfg = LakeConfig(root_dir=Path(args.data_dir).resolve())
 
     if args.cmd == "backfill":
-        start_dt = date.fromisoformat(args.start)
-        end_dt = date.fromisoformat(args.end) if args.end else today_ist()
+        try:
+            start_dt = date.fromisoformat(args.start)
+            end_dt = date.fromisoformat(args.end) if args.end else today_ist()
+        except ValueError as exc:
+            parser.error(f"Invalid ISO date: {exc}")
+        if start_dt > end_dt:
+            parser.error(f"--start ({start_dt}) must not be after --end ({end_dt})")
         asyncio.run(run_backfill(cfg, start_dt, end_dt, args.include_fo, args.amfi_history, force=args.force))
         print_status(cfg)
     elif args.cmd == "daily":
@@ -353,6 +361,8 @@ def main() -> None:
         print("Doctor Repair Summary:", report)
         print("Doctor Quality Audit:", {k: v for k, v in quality.items() if k != "jump_examples"})
         print_status(cfg)
+        if args.strict and (quality["vwap_unit_anomalies"] > 0 or quality["likely_missing_actions"] > 0):
+            sys.exit(1)
     elif args.cmd == "status":
         print_status(cfg)
     elif args.cmd == "pull":
@@ -365,7 +375,13 @@ def main() -> None:
         print("Sync Summary:", stats)
     elif args.cmd == "stage-release":
         prev_m = Path(args.prev_manifest).resolve() if args.prev_manifest else None
-        prepare_release_staging(cfg.root_dir, Path(args.staging_dir).resolve(), previous_manifest_path=prev_m, strict=args.strict)
+        prepare_release_staging(
+            cfg.root_dir,
+            Path(args.staging_dir).resolve(),
+            previous_manifest_path=prev_m,
+            tag=args.tag,
+            strict=args.strict,
+        )
     elif args.cmd == "prune-release":
         stg_d = Path(args.staging_dir).resolve() if args.staging_dir else None
         prune_retired_release_assets(cfg.root_dir, tag=args.tag, staging_dir=stg_d)

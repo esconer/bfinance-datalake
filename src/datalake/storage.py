@@ -119,8 +119,8 @@ def _clean_object_value(v: object) -> str | None:
     try:
         if pd.isna(v):
             return None
-    except Exception:
-        pass
+    except (TypeError, ValueError):
+        return str(v)
     return str(v)
 
 
@@ -142,8 +142,28 @@ def _coerce_numeric_series(s: pd.Series, default_val: float | None = None) -> pd
     return res
 
 
+def _strip_tz_to_naive(s: pd.Series) -> pd.Series:
+    """Convert a datetime/tz-aware/mixed temporal series to tz-naive datetime64[ns]."""
+    if isinstance(s.dtype, pd.DatetimeTZDtype):
+        return s.dt.tz_localize(None)
+    if pd.api.types.is_datetime64_any_dtype(s):
+        return s
+    # Mixed tz-aware / tz-naive / string timestamps: strip per-element tz preserving wall-clock date
+    def _strip_elem(v: object) -> object:
+        if v is None or v is pd.NA:
+            return pd.NaT
+        if isinstance(v, pd.Timestamp):
+            return v.tz_localize(None) if v.tzinfo is not None else v
+        if hasattr(v, "tzinfo") and getattr(v, "tzinfo", None) is not None:
+            return v.replace(tzinfo=None)
+        return v
+
+    cleaned = s.map(_strip_elem)
+    return pd.to_datetime(cleaned, format="mixed", errors="coerce")
+
+
 def sanitize_for_parquet(df: pd.DataFrame) -> pd.DataFrame:
-    """Ensure numeric action columns are float64, scrub +/-Inf to NaN, and normalize object columns for Parquet serialization."""
+    """Ensure numeric action columns are float64, scrub +/-Inf to NaN, normalize tz-aware datetimes, and normalize object columns for Parquet serialization."""
     out = df.copy()
     if out.columns.duplicated().any():
         out = out.loc[:, ~out.columns.duplicated()].copy()
@@ -152,6 +172,8 @@ def sanitize_for_parquet(df: pd.DataFrame) -> pd.DataFrame:
         if _is_numeric_col(str(col)):
             default_v = 1.0 if col == "ShareMultiplier" else None
             out[col] = _coerce_numeric_series(out[col], default_val=default_v)
+        elif isinstance(out[col].dtype, pd.DatetimeTZDtype):
+            out[col] = out[col].dt.tz_localize(None)
         elif pd.api.types.is_float_dtype(out[col]):
             out[col] = out[col].replace([np.inf, -np.inf], np.nan)
         elif pd.api.types.is_object_dtype(out[col]):
@@ -182,6 +204,7 @@ def write_parquet_atomic(
     `row_group_size=10_000` so remote HTTP Byte-Range queries (DuckDB httpfs / PyArrow)
     only download ~250 KB per stock instead of the whole file.
     """
+    row_group_size = max(1, int(row_group_size))
     target_path.parent.mkdir(parents=True, exist_ok=True)
     clean_df = df if already_sanitized else sanitize_for_parquet(df)
     tmp_path = target_path.with_name(f"{target_path.stem}.{uuid.uuid4().hex[:8]}.tmp")
@@ -244,7 +267,14 @@ def upsert_parquet_partition(
         existing_df = read_table_safe(target_path)
         if existing_df.columns.duplicated().any():
             existing_df = existing_df.loc[:, ~existing_df.columns.duplicated()].copy()
-        new_clean = new_df.loc[:, ~new_df.columns.duplicated()].copy() if new_df.columns.duplicated().any() else new_df
+        new_clean = new_df.loc[:, ~new_df.columns.duplicated()].copy() if new_df.columns.duplicated().any() else new_df.copy()
+        # Harmonize temporal columns when one side is datetime/tz-aware and the other is string/tz-aware
+        for col in set(existing_df.columns) & set(new_clean.columns):
+            ex_dt = pd.api.types.is_datetime64_any_dtype(existing_df[col]) or isinstance(existing_df[col].dtype, pd.DatetimeTZDtype)
+            nw_dt = pd.api.types.is_datetime64_any_dtype(new_clean[col]) or isinstance(new_clean[col].dtype, pd.DatetimeTZDtype)
+            if ex_dt or nw_dt:
+                existing_df[col] = _strip_tz_to_naive(existing_df[col])
+                new_clean[col] = _strip_tz_to_naive(new_clean[col])
         combined = sanitize_for_parquet(pd.concat([existing_df, new_clean], ignore_index=True))
         del existing_df, new_clean
     else:

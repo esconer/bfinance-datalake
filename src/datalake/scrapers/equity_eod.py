@@ -115,9 +115,13 @@ def repair_ohlc(df: pd.DataFrame) -> pd.DataFrame:
     if df.empty:
         return df
     out = df.copy()
-    for col in ("Open", "High", "Low", "Close", "PrevClose"):
+    for col in ("Open", "High", "Low", "Close", "PrevClose", "Last"):
         if col in out.columns:
-            out[col] = pd.to_numeric(out[col], errors="coerce").astype("float64")
+            out[col] = pd.to_numeric(out[col], errors="coerce").replace([np.inf, -np.inf], np.nan).astype("float64")
+    for col in ("Volume", "TurnoverValue", "Trades", "DeliverableQty", "DeliveryPct"):
+        if col in out.columns:
+            s = pd.to_numeric(out[col], errors="coerce").replace([np.inf, -np.inf], np.nan)
+            out[col] = s.where(s >= 0, np.nan)
 
     open_zero = (out["Open"].isna()) | (out["Open"] <= 0)
     if open_zero.any():
@@ -378,11 +382,20 @@ class EquityEODScraper:
                             if resp.status_code == 404:
                                 self.state.record("upstox_cloud_seed", key, "HOLIDAY", source_url=url)
                             elif resp.status_code == 400:
-                                err_codes = [
-                                    str(e.get("errorCode", ""))
-                                    for e in (resp.json().get("errors") or [])
-                                    if isinstance(e, dict)
-                                ] if resp.headers.get("content-type", "").startswith("application/json") else []
+                                ctype = next(
+                                    (v for k, v in resp.headers.items() if k.lower() == "content-type"),
+                                    "",
+                                ).lower()
+                                err_codes: list[str] = []
+                                if "json" in ctype or resp.text.lstrip().startswith("{"):
+                                    try:
+                                        err_codes = [
+                                            str(e.get("errorCode", ""))
+                                            for e in (resp.json().get("errors") or [])
+                                            if isinstance(e, dict)
+                                        ]
+                                    except Exception:
+                                        err_codes = []
                                 if "UDAPI100011" in err_codes:
                                     self.state.record("upstox_cloud_seed", key, "HOLIDAY", source_url=url)
                                 else:
@@ -396,7 +409,7 @@ class EquityEODScraper:
                             candles, columns=["Date", "Open", "High", "Low", "Close", "Volume", "OI"]
                         )
                         out = pd.DataFrame({
-                            "Date": pd.to_datetime(cdf["Date"]).dt.tz_localize(None).dt.normalize(),
+                            "Date": pd.to_datetime(cdf["Date"], errors="coerce").dt.tz_localize(None).dt.normalize(),
                             "Exchange": "NSE",
                             "InstrumentId": sym,
                             "Symbol": sym,
@@ -414,6 +427,11 @@ class EquityEODScraper:
                             "DeliverableQty": pd.NA,
                             "DeliveryPct": pd.NA,
                         })
+                        out = out.dropna(subset=["Date", "Close"])
+                        out = out[np.isfinite(out["Close"]) & (out["Close"] > 0)].reset_index(drop=True)
+                        if out.empty:
+                            self.state.record("upstox_cloud_seed", key, "HOLIDAY", source_url=url)
+                            return key, None, url
                         return key, repair_ohlc(out), url
                     except Exception as exc:
                         logger.debug("[Upstox Cloud Seed %s] %s", sym, exc)
@@ -534,7 +552,14 @@ class EquityEODScraper:
         if resp.status_code in (404, 403) or resp.text[:250].lstrip().startswith("<"):
             mirror_url = f"https://www.nseindia.com/products/content/sec_bhavdata_full_{day:%d%m%Y}.csv"
             try:
-                m_resp = await self.http.get(mirror_url, headers=ARCHIVE_HEADERS, prime_nse=True, fallback_proxy=False)
+                m_resp = await self.http.get(
+                    mirror_url,
+                    headers=ARCHIVE_HEADERS,
+                    prime_nse=True,
+                    fallback_proxy=False,
+                    retries=1,
+                    timeout=10.0,
+                )
                 if m_resp.status_code == 200 and "SYMBOL" in m_resp.text[:250].upper():
                     resp, url = m_resp, mirror_url
             except Exception:
@@ -597,9 +622,16 @@ class EquityEODScraper:
         resp = await self.http.get(url, headers=ARCHIVE_HEADERS)
         if resp.status_code in (404, 403) or not resp.content.startswith(b"PK"):
             return None, None, url
-        with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
-            df = pd.read_csv(zf.open(zf.namelist()[0]), on_bad_lines="skip")
-        return self._normalize_udiff(df, day, "NSE"), resp.content, url
+        try:
+            with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+                names = zf.namelist()
+                if not names:
+                    return None, None, url
+                df = pd.read_csv(zf.open(names[0]), on_bad_lines="skip")
+        except (zipfile.BadZipFile, OSError, pd.errors.EmptyDataError):
+            return None, None, url
+        norm = self._normalize_udiff(df, day, "NSE")
+        return (norm if not norm.empty else None), resp.content, url
 
     async def _fetch_nse_legacy_cm(self, day: date) -> tuple[pd.DataFrame | None, bytes | None, str]:
         mon = day.strftime("%b").upper()
@@ -607,8 +639,14 @@ class EquityEODScraper:
         resp = await self.http.get(url, headers=ARCHIVE_HEADERS)
         if resp.status_code in (404, 403) or not resp.content.startswith(b"PK"):
             return None, None, url
-        with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
-            df = pd.read_csv(zf.open(zf.namelist()[0]), on_bad_lines="skip")
+        try:
+            with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+                names = zf.namelist()
+                if not names:
+                    return None, None, url
+                df = pd.read_csv(zf.open(names[0]), on_bad_lines="skip")
+        except (zipfile.BadZipFile, OSError, pd.errors.EmptyDataError):
+            return None, None, url
         df.columns = [c.strip() for c in df.columns]
         out = pd.DataFrame({
             "Date": pd.Timestamp(day),
@@ -760,7 +798,12 @@ class EquityEODScraper:
 
     @staticmethod
     def _normalize_udiff(df: pd.DataFrame, day: date, exchange: str) -> pd.DataFrame:
+        if df is None or df.empty:
+            return pd.DataFrame()
         df.columns = [c.strip() for c in df.columns]
+        required = ("TckrSymb", "SctySrs", "ISIN", "OpnPric", "HghPric", "LwPric", "ClsPric")
+        if any(c not in df.columns for c in required):
+            return pd.DataFrame()
         if "Sgmt" in df.columns:
             df = df[df["Sgmt"].astype(str).str.strip() == "CM"].copy()
         sym_s = df["TckrSymb"].astype(str).str.strip()

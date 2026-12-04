@@ -39,7 +39,6 @@ from datalake import (
     BHAV_REQUIRED_FIELDS,
     INSTITUTIONAL_SCREENS,
     LIQUIDITY_ADV_LOOKBACK_SESSIONS,
-    RemoteLakeClient,
     UnifiedLakeEngine,
 )
 
@@ -402,6 +401,7 @@ def _seed_workbench_datalake(lake_dir: Path) -> UnifiedLakeEngine:
             shp_rows.append({
                 "Symbol": c["symbol"],
                 "ScripCode": c["bse"],
+                "QuarterId": int(qdt.strftime("%Y%m%d")),
                 "QuarterEnd": qdt.strftime("%Y-%m-%d"),
                 "PromoterPct": round(max(0.0, c["promo_pct"] - drift * 0.2), 2),
                 "PromoterPledgedPct": c["pledge_pct"],
@@ -1081,8 +1081,12 @@ def create_server(state_holder: dict[str, Any], port: int = 3000) -> ThreadingHT
                 })
                 return
 
+            if path in ("/api/profile", "/api/screen", "/api/ai-context-india", "/api/bhavcopy", "/api/sql") and engine is None:
+                self._send_json({"error": "Workbench engine is still initializing"}, status=503)
+                return
+
             if path == "/api/profile":
-                sym = (qs.get("symbol") or ["TCS"])[0]
+                sym = ((qs.get("symbol") or ["TCS"])[0] or "TCS").strip() or "TCS"
                 try:
                     t = engine.ticker(sym)
                     prof = engine.research_profile(sym)
@@ -1096,7 +1100,7 @@ def create_server(state_holder: dict[str, Any], port: int = 3000) -> ThreadingHT
                             "cashflow": _df_to_stmt_payload(t.cashflow),
                         },
                     })
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001
                     self._send_json({"error": str(exc)}, status=400)
                 return
 
@@ -1112,7 +1116,7 @@ def create_server(state_holder: dict[str, Any], port: int = 3000) -> ThreadingHT
                         "sql_filter": spec["sql_filter"],
                         "rows": df.to_dict(orient="records") if not df.empty else [],
                     })
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001
                     self._send_json({"error": str(exc)}, status=400)
                 return
 
@@ -1125,15 +1129,21 @@ def create_server(state_holder: dict[str, Any], port: int = 3000) -> ThreadingHT
                     {"symbol": "ICICIBANK", "quantity": 3500, "market_value": 4707500.0},
                     {"symbol": "BHARTIARTL", "quantity": 2000, "market_value": 3370000.0},
                 ]
-                ctx = engine.ai_context_india(
-                    positions=positions,
-                    symbols=[p["symbol"] for p in positions],
-                )
-                self._send_json(ctx)
+                try:
+                    ctx = engine.ai_context_india(
+                        positions=positions,
+                        symbols=[p["symbol"] for p in positions],
+                    )
+                    self._send_json(ctx)
+                except Exception as exc:  # noqa: BLE001
+                    self._send_json({"error": str(exc)}, status=400)
                 return
 
             if path == "/api/bhavcopy":
-                self._send_json({"records": engine.bhavcopy_records()})
+                try:
+                    self._send_json({"records": engine.bhavcopy_records()})
+                except Exception as exc:  # noqa: BLE001
+                    self._send_json({"error": str(exc)}, status=400)
                 return
 
             if path == "/api/sql":
@@ -1141,7 +1151,7 @@ def create_server(state_holder: dict[str, Any], port: int = 3000) -> ThreadingHT
                 try:
                     df = engine.sql(query)
                     self._send_json({"rows": df.to_dict(orient="records")})
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001
                     self._send_json({"error": str(exc)}, status=400)
                 return
 
@@ -1174,7 +1184,7 @@ def main() -> None:
     def _bg_verify() -> None:
         try:
             state_holder["verification"] = run_verification_suite()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             state_holder["verification"] = {"status": "failed", "error": str(exc)}
 
     threading.Thread(target=_bg_verify, daemon=True).start()
@@ -1189,6 +1199,6 @@ def main() -> None:
 if __name__ == "__main__":
     try:
         main()
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)

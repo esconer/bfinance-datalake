@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
 import gc
 import hashlib
 import io
@@ -9,9 +8,12 @@ import json
 import logging
 import math
 import os
+import re
 import shutil
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
+
 import numpy as np
 import pandas as pd
 
@@ -23,6 +25,23 @@ from datalake.storage import read_table_safe, sanitize_for_parquet, write_parque
 logger = logging.getLogger("datalake.sync")
 
 CONTRACT_VERSION = "1.0.0"
+
+
+def _parse_dates_safe(series: pd.Series) -> pd.Series:
+    """Parse date/datetime series accurately for both ISO YYYY-MM-DD and Indian DD-MM-YYYY formats."""
+    if isinstance(series.dtype, pd.DatetimeTZDtype):
+        return series.dt.tz_localize(None)
+    if pd.api.types.is_datetime64_any_dtype(series):
+        return series
+    str_s = series.astype(str).str.strip()
+    iso_mask = series.notna() & str_s.str.match(r"^\d{4}-\d{2}-\d{2}(?:[T\s].*)?$")
+    out = pd.Series(pd.NaT, index=series.index, dtype="datetime64[ns]")
+    if iso_mask.any():
+        out.loc[iso_mask] = pd.to_datetime(str_s[iso_mask], format="ISO8601", errors="coerce")
+    non_iso = series.notna() & ~iso_mask
+    if non_iso.any():
+        out.loc[non_iso] = pd.to_datetime(series[non_iso], format="mixed", dayfirst=True, errors="coerce")
+    return out
 
 
 def _classify_sync_profile(rel_path: str) -> str:
@@ -117,8 +136,8 @@ def build_manifest(data_dir: Path) -> dict:
                         max_ts = pd.to_datetime(d_df[date_col], format="mixed", errors="coerce").max()
                         if pd.notna(max_ts):
                             max_dt_str = max_ts.strftime("%Y-%m-%d")
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("[Manifest] Date watermark skipped for %s: %s", rel, exc)
         entry = {
             "asset_name": asset_name,
             "size_bytes": pq.stat().st_size,
@@ -431,8 +450,9 @@ def build_company_dossier_pack(
             try:
                 fo_df = read_table_safe(fo_files[-1])
                 if not fo_df.empty and "Date" in fo_df.columns and "Symbol" in fo_df.columns:
-                    max_fo_dt = pd.to_datetime(fo_df["Date"]).max()
-                    latest_fo = fo_df[pd.to_datetime(fo_df["Date"]) == max_fo_dt].copy()
+                    fo_dt = _parse_dates_safe(fo_df["Date"])
+                    max_fo_dt = fo_dt.max()
+                    latest_fo = fo_df[fo_dt == max_fo_dt].copy() if pd.notna(max_fo_dt) else pd.DataFrame()
                     for col in latest_fo.select_dtypes(include=["datetime64[ns]", "datetimetz"]).columns:
                         latest_fo[col] = latest_fo[col].dt.strftime("%Y-%m-%d")
                     latest_fo["_CanonSym"] = (
@@ -446,23 +466,31 @@ def build_company_dossier_pack(
                             if sort_cols:
                                 clean_sub = clean_sub.sort_values(sort_cols)
                             by_sym.setdefault(sym_str, {})["option_chain"] = clean_sub.to_dict("records")
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 logger.debug("[Dossier Pack F&O] %s", exc)
 
     if not by_sym:
         return {}
 
     def _clean_json_val(v: Any) -> Any:
+        if v is None or v is pd.NA or v is pd.NaT:
+            return None
         if isinstance(v, float) and not math.isfinite(v):
             return None
         if isinstance(v, dict):
             return {k: _clean_json_val(val) for k, val in v.items()}
         if isinstance(v, list):
             return [_clean_json_val(item) for item in v]
+        try:
+            if pd.isna(v):
+                return None
+        except (TypeError, ValueError):
+            pass
         return v
 
     offsets: dict[str, list[int]] = {}
     cursor = 0
+    staging_dir.mkdir(parents=True, exist_ok=True)
     pack_path = staging_dir / "by_ticker__nse_dossier.pack"
     with pack_path.open("wb") as f:
         for sym in sorted(by_sym.keys()):
@@ -483,7 +511,7 @@ def build_market_screener_snapshot(data_dir: Path, staging_dir: Path) -> dict | 
     eng = UnifiedLakeEngine(data_dir)
     try:
         df = eng._compute_live_screener_df()
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         logger.debug("[Screener Snapshot] Note: %s", exc)
         return None
     finally:
@@ -514,17 +542,23 @@ def build_fo_option_chain_snapshot(data_dir: Path, staging_dir: Path) -> dict | 
     fo_dir = data_dir / "derivatives"
     if not fo_dir.exists():
         return None
-    curr_yr = today_ist().year
-    p = fo_dir / f"nse_fo_{curr_yr}.parquet"
-    if not p.exists():
-        p = fo_dir / f"nse_fo_{curr_yr - 1}.parquet"
-        if not p.exists():
-            return None
+    fo_candidates = sorted(fo_dir.glob("nse_fo_*.parquet"), reverse=True)
+    if not fo_candidates:
+        return None
     try:
-        df = read_table_safe(p)
+        df = pd.DataFrame()
+        for cand in fo_candidates:
+            try:
+                tmp_df = read_table_safe(cand)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("[FO Snapshot] Skipping unreadable %s: %s", cand.name, exc)
+                continue
+            if not tmp_df.empty and "Date" in tmp_df.columns:
+                df = tmp_df
+                break
         if df.empty or "Date" not in df.columns:
             return None
-        dt_s = pd.to_datetime(df["Date"], format="mixed", dayfirst=True, errors="coerce")
+        dt_s = _parse_dates_safe(df["Date"])
         max_dt = dt_s.max()
         if pd.isna(max_dt):
             return None
@@ -538,6 +572,7 @@ def build_fo_option_chain_snapshot(data_dir: Path, staging_dir: Path) -> dict | 
 
         local_snap = data_dir / "snapshots" / "fo_option_chain_latest.parquet"
         write_parquet_atomic(latest_df, local_snap, row_group_size=5_000)
+        staging_dir.mkdir(parents=True, exist_ok=True)
         asset_name = "snapshots__fo_option_chain_latest.parquet"
         dst = staging_dir / asset_name
         shutil.copy2(local_snap, dst)
@@ -546,7 +581,7 @@ def build_fo_option_chain_snapshot(data_dir: Path, staging_dir: Path) -> dict | 
             "size_bytes": dst.stat().st_size,
             "sha256": compute_sha256(dst),
         }
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         logger.debug("[FO Snapshot] Note: %s", exc)
         return None
 
@@ -572,12 +607,26 @@ def _compute_curr_year_carry_factors(
     raw_key = combined[key_col].astype(str).str.replace(r"\.0$", "", regex=True).str.strip().str.upper()
     combined["_CanonSym"] = raw_key.map(lambda s: alias_to_canon.get(s, s))
 
+    if "Date" not in combined.columns:
+        return {}
+    combined["Date"] = _parse_dates_safe(combined["Date"])
+    combined = combined.dropna(subset=["Date"])
+    if combined.empty:
+        return {}
+
     carry: dict[str, tuple[float, float]] = {}
     for sym, grp in combined.groupby("_CanonSym"):
-        clean_grp = grp.drop(columns=["_CanonSym"]).sort_values("Date").drop_duplicates("Date")
+        clean_grp = grp.drop(columns=["_CanonSym"])
+        if exch == "NSE":
+            clean_grp = UnifiedLakeEngine._dedup_nse_equity_series(clean_grp)
+        else:
+            clean_grp = clean_grp.sort_values("Date").drop_duplicates("Date", keep="last")
         if clean_grp.empty:
             continue
         first_row = clean_grp.iloc[0].copy()
+        first_dt = pd.to_datetime(first_row["Date"], errors="coerce")
+        if pd.isna(first_dt):
+            continue
         anchor_price = 100.0
         for cand_col in ("PrevClose", "Open", "Close"):
             cand_val = pd.to_numeric(first_row.get(cand_col), errors="coerce")
@@ -585,7 +634,7 @@ def _compute_curr_year_carry_factors(
                 anchor_price = float(cand_val)
                 break
         anchor = first_row.copy()
-        anchor["Date"] = pd.Timestamp(year=pd.to_datetime(first_row["Date"]).year - 1, month=12, day=31)
+        anchor["Date"] = pd.Timestamp(year=int(first_dt.year) - 1, month=12, day=31)
         anchor["Close"] = anchor_price
         anchor["Open"] = anchor_price
         anchor["High"] = anchor_price
@@ -593,6 +642,8 @@ def _compute_curr_year_carry_factors(
 
         test_df = pd.concat([pd.DataFrame([anchor]), clean_grp], ignore_index=True)
         adj_df = adjuster.apply_adjustments(test_df, str(sym), exchange=exch, auto_adjust=False, include_future_splits=True)
+        if adj_df.empty or "Adj Close" not in adj_df.columns:
+            continue
         adj_val = float(adj_df["Adj Close"].iloc[0])
         p_factor = round(adj_val / anchor_price, 8) if (math.isfinite(adj_val) and anchor_price > 0.0) else 1.0
         raw_splits = adj_df["Stock Splits"].iloc[1:].replace(0.0, 1.0).to_numpy(dtype=float)
@@ -623,6 +674,25 @@ def build_by_ticker_packs(
 
     current_year = today_ist().year
     eng = UnifiedLakeEngine(data_dir)
+    try:
+        return _build_by_ticker_packs_with_engine(
+            eng, data_dir, staging_dir, manifest, current_year, old_manifest=old_manifest, remote_sizes=remote_sizes
+        )
+    finally:
+        if hasattr(eng, "close"):
+            eng.close()
+
+
+def _build_by_ticker_packs_with_engine(
+    eng: UnifiedLakeEngine,
+    data_dir: Path,
+    staging_dir: Path,
+    manifest: dict,
+    current_year: int,
+    old_manifest: dict | None = None,
+    remote_sizes: dict[str, int] | None = None,
+) -> dict[str, dict]:
+    eq_dir = data_dir / "equities"
     eng._ensure_crosswalk()
     resolver = eng.resolver
 
@@ -809,8 +879,8 @@ def prepare_release_staging(
         try:
             old_m = json.loads(previous_manifest_path.read_text(encoding="utf-8"))
             old_shas = {k: v.get("sha256", "") for k, v in old_m.get("files", {}).items()}
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("[Release Stage] Could not read previous manifest: %s", exc)
         if os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN"):
             try:
                 out = subprocess.check_output(
@@ -824,7 +894,8 @@ def prepare_release_staging(
                     for a in assets
                     if isinstance(a, dict) and a.get("name")
                 }
-            except Exception:
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("[Release Stage] Could not inspect remote release assets: %s", exc)
                 remote_sizes = None
 
     _opt_eng = UnifiedLakeEngine(data_dir)
@@ -860,6 +931,8 @@ def prepare_release_staging(
             f"unexplained_price_jumps={q_rep['unexplained_price_jumps']}"
         )
 
+    if staging_dir == data_dir:
+        raise ValueError(f"staging_dir must not equal data_dir ({data_dir})")
     if staging_dir.exists():
         shutil.rmtree(staging_dir)
     staging_dir.mkdir(parents=True, exist_ok=True)
@@ -981,7 +1054,7 @@ def prune_retired_release_assets(
             logger.info("[Release Prune] Deleting retired release asset: %s", name)
             subprocess.run(["gh", "release", "delete-asset", tag, name, "-y"], check=False)
             deleted.append(name)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         logger.warning("[Release Prune] Asset pruning note: %s", exc)
     return deleted
 
@@ -1025,18 +1098,24 @@ async def pull_from_github_release(
         to_download: list[tuple[str, dict]] = []
         skipped = 0
 
+        pattern_re = re.compile(pattern, re.IGNORECASE) if pattern else None
         for rel_path, meta in files_map.items():
             if not _matches_sync_profile(rel_path, meta, profile):
                 continue
-            if pattern:
-                import re
-                if not re.search(pattern, rel_path, re.IGNORECASE) and not re.search(pattern, meta.get("asset_name", ""), re.IGNORECASE):
-                    continue
+            if (
+                pattern_re is not None
+                and not pattern_re.search(rel_path)
+                and not pattern_re.search(meta.get("asset_name", ""))
+            ):
+                continue
             local_file = target_root / rel_path
-            if local_file.exists() and local_file.stat().st_size == meta["size_bytes"]:
-                if compute_sha256(local_file) == meta["sha256"]:
-                    skipped += 1
-                    continue
+            if (
+                local_file.exists()
+                and local_file.stat().st_size == meta["size_bytes"]
+                and compute_sha256(local_file) == meta["sha256"]
+            ):
+                skipped += 1
+                continue
             to_download.append((rel_path, meta))
 
         logger.info(

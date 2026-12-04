@@ -5,6 +5,8 @@ import io
 import logging
 import zipfile
 from datetime import date, timedelta
+
+import numpy as np
 import pandas as pd
 
 from datalake.config import LakeConfig, today_ist
@@ -123,17 +125,30 @@ class DerivativesEODScraper:
             resp = await self.http.get(url, headers=ARCHIVE_HEADERS)
             if resp.status_code in (404, 403) or not resp.content.startswith(b"PK"):
                 return None, None, url
-            with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
-                df = pd.read_csv(zf.open(zf.namelist()[0]), on_bad_lines="skip")
-            return self._normalize_fo_udiff(df, day, "NSE"), resp.content, url
+            try:
+                with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+                    names = zf.namelist()
+                    if not names:
+                        return None, None, url
+                    df = pd.read_csv(zf.open(names[0]), on_bad_lines="skip")
+            except (zipfile.BadZipFile, OSError, pd.errors.EmptyDataError):
+                return None, None, url
+            norm = self._normalize_fo_udiff(df, day, "NSE")
+            return (norm if not norm.empty else None), resp.content, url
 
         mon = day.strftime("%b").upper()
         url = f"https://nsearchives.nseindia.com/content/historical/DERIVATIVES/{day:%Y}/{mon}/fo{day:%d}{mon}{day:%Y}bhav.csv.zip"
         resp = await self.http.get(url, headers=ARCHIVE_HEADERS)
         if resp.status_code in (404, 403) or not resp.content.startswith(b"PK"):
             return None, None, url
-        with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
-            raw_csv = zf.open(zf.namelist()[0]).read().decode("utf-8", errors="replace")
+        try:
+            with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+                names = zf.namelist()
+                if not names:
+                    return None, None, url
+                raw_csv = zf.open(names[0]).read().decode("utf-8", errors="replace")
+        except (zipfile.BadZipFile, OSError):
+            return None, None, url
 
         lines = [
             ln for i, ln in enumerate(raw_csv.splitlines())
@@ -162,16 +177,8 @@ class DerivativesEODScraper:
             "OpenInterest": pd.to_numeric(df["OPEN_INT"], errors="coerce").astype("float64"),
             "ChangeInOI": pd.to_numeric(df["CHG_IN_OI"], errors="coerce").astype("float64"),
         })
-        zc = (out["Close"].isna()) | (out["Close"] <= 0)
-        out.loc[zc, "Close"] = out.loc[zc, "SettlePrice"]
-        for col in ("Open", "High", "Low"):
-            z = (out[col].isna()) | (out[col] <= 0)
-            out.loc[z, col] = out.loc[z, "Close"]
-        out = out[(out["Contracts"] > 0) | (out["OpenInterest"] > 0)]
-        out = out.drop_duplicates(
-            subset=["Date", "InstrumentType", "Symbol", "ExpiryDate", "StrikePrice", "OptionType"]
-        ).reset_index(drop=True)
-        return out, resp.content, url
+        out = self._finalize_fo_frame(out)
+        return (out if not out.empty else None), resp.content, url
 
     async def fetch_bse_fo_day(self, day: date) -> tuple[pd.DataFrame | None, bytes | None, str]:
         if day < self.FO_UDIFF_CUTOVER:
@@ -183,12 +190,52 @@ class DerivativesEODScraper:
         head_txt = resp.text[:250].lstrip()
         if head_txt.startswith("<") or "TradDt" not in head_txt:
             return None, None, url
-        df = pd.read_csv(io.StringIO(resp.text), on_bad_lines="skip")
-        return self._normalize_fo_udiff(df, day, "BSE"), resp.content, url
+        try:
+            df = pd.read_csv(io.StringIO(resp.text), on_bad_lines="skip")
+        except pd.errors.EmptyDataError:
+            return None, None, url
+        norm = self._normalize_fo_udiff(df, day, "BSE")
+        return (norm if not norm.empty else None), resp.content, url
 
     @staticmethod
-    def _normalize_fo_udiff(df: pd.DataFrame, day: date, exchange: str) -> pd.DataFrame:
+    def _finalize_fo_frame(out: pd.DataFrame) -> pd.DataFrame:
+        if out.empty:
+            return out
+        num_cols = (
+            "StrikePrice", "Open", "High", "Low", "Close", "SettlePrice",
+            "UnderlyingPrice", "Contracts", "TurnoverValue", "OpenInterest", "ChangeInOI",
+        )
+        for col in num_cols:
+            if col in out.columns:
+                out[col] = pd.to_numeric(out[col], errors="coerce").replace([np.inf, -np.inf], np.nan).astype("float64")
+        for col in ("Contracts", "TurnoverValue", "OpenInterest"):
+            if col in out.columns:
+                out.loc[out[col] < 0, col] = np.nan
+        zc = (out["Close"].isna()) | (out["Close"] <= 0)
+        out.loc[zc, "Close"] = out.loc[zc, "SettlePrice"]
+        for col in ("Open", "High", "Low"):
+            z = (out[col].isna()) | (out[col] <= 0)
+            out.loc[z, col] = out.loc[z, "Close"]
+        swapped = out["High"] < out["Low"]
+        if swapped.any():
+            out.loc[swapped, ["High", "Low"]] = out.loc[swapped, ["Low", "High"]].to_numpy()
+        oc_max = out[["Open", "Close"]].max(axis=1)
+        oc_min = out[["Open", "Close"]].min(axis=1)
+        out["High"] = np.maximum(out["High"], oc_max)
+        out["Low"] = np.minimum(out["Low"], oc_min)
+        out = out[(out["Contracts"] > 0) | (out["OpenInterest"] > 0)]
+        return out.drop_duplicates(
+            subset=["Date", "InstrumentType", "Symbol", "ExpiryDate", "StrikePrice", "OptionType"]
+        ).reset_index(drop=True)
+
+    @classmethod
+    def _normalize_fo_udiff(cls, df: pd.DataFrame, day: date, exchange: str) -> pd.DataFrame:
+        if df is None or df.empty:
+            return pd.DataFrame()
         df.columns = [c.strip() for c in df.columns]
+        required = ("FinInstrmTp", "TckrSymb", "XpryDt", "ClsPric")
+        if any(c not in df.columns for c in required):
+            return pd.DataFrame()
         out = pd.DataFrame({
             "Date": pd.Timestamp(day),
             "Exchange": exchange,
@@ -208,9 +255,4 @@ class DerivativesEODScraper:
             "OpenInterest": pd.to_numeric(df["OpnIntrst"], errors="coerce").astype("float64"),
             "ChangeInOI": pd.to_numeric(df["ChngInOpnIntrst"], errors="coerce").astype("float64"),
         })
-        zc = (out["Close"].isna()) | (out["Close"] <= 0)
-        out.loc[zc, "Close"] = out.loc[zc, "SettlePrice"]
-        for col in ("Open", "High", "Low"):
-            z = (out[col].isna()) | (out[col] <= 0)
-            out.loc[z, col] = out.loc[z, "Close"]
-        return out[(out["Contracts"] > 0) | (out["OpenInterest"] > 0)].reset_index(drop=True)
+        return cls._finalize_fo_frame(out)

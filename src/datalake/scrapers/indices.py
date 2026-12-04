@@ -6,6 +6,8 @@ import json
 import logging
 from datetime import date, timedelta
 from urllib.parse import quote
+
+import numpy as np
 import pandas as pd
 
 from datalake.config import LakeConfig, today_ist
@@ -187,10 +189,21 @@ class IndicesScraper:
             df["Date"] = pd.to_datetime(df["Date"], format="mixed", dayfirst=True, errors="coerce")
             for c in ("Open", "High", "Low", "Close"):
                 if c in df.columns:
-                    df[c] = pd.to_numeric(df[c].astype(str).str.strip().replace("-", pd.NA), errors="coerce")
+                    df[c] = pd.to_numeric(
+                        df[c].astype(str).str.replace(",", "").str.strip().replace("-", pd.NA),
+                        errors="coerce",
+                    ).replace([np.inf, -np.inf], np.nan)
             for c in ("Open", "High", "Low"):
                 if c in df.columns:
-                    df[c] = df[c].fillna(df["Close"])
+                    df[c] = df[c].where(df[c] > 0, df["Close"])
+            if all(c in df.columns for c in ("Open", "High", "Low", "Close")):
+                swapped = df["High"] < df["Low"]
+                if swapped.any():
+                    df.loc[swapped, ["High", "Low"]] = df.loc[swapped, ["Low", "High"]].to_numpy()
+                oc_max = df[["Open", "Close"]].max(axis=1)
+                oc_min = df[["Open", "Close"]].min(axis=1)
+                df["High"] = np.maximum(df["High"], oc_max)
+                df["Low"] = np.minimum(df["Low"], oc_min)
             df["IndexName"] = idx_name
 
             if not tri_df.empty and "Date" in tri_df.columns and "TotalReturnsIndex" in tri_df.columns:
@@ -329,7 +342,10 @@ class IndicesScraper:
                         def _num_col(col_name: str) -> pd.Series:
                             if col_name not in df.columns:
                                 return pd.Series(float("nan"), index=df.index, dtype="float64")
-                            return pd.to_numeric(df[col_name].astype(str).str.strip().replace("-", pd.NA), errors="coerce")
+                            return pd.to_numeric(
+                                df[col_name].astype(str).str.replace(",", "").str.strip().replace("-", pd.NA),
+                                errors="coerce",
+                            ).replace([np.inf, -np.inf], np.nan)
 
                         out = pd.DataFrame({
                             "Date": pd.Timestamp(d),
@@ -345,7 +361,14 @@ class IndicesScraper:
                             "DivYield": _num_col("Div Yield"),
                         })
                         for c in ("Open", "High", "Low"):
-                            out[c] = out[c].fillna(out["Close"])
+                            out[c] = out[c].where(out[c] > 0, out["Close"])
+                        swapped = out["High"] < out["Low"]
+                        if swapped.any():
+                            out.loc[swapped, ["High", "Low"]] = out.loc[swapped, ["Low", "High"]].to_numpy()
+                        oc_max = out[["Open", "Close"]].max(axis=1)
+                        oc_min = out[["Open", "Close"]].min(axis=1)
+                        out["High"] = np.maximum(out["High"], oc_max)
+                        out["Low"] = np.minimum(out["Low"], oc_min)
                         return d, out, resp.content, url, None
                     except Exception as exc:
                         return d, None, None, url, exc
@@ -445,7 +468,8 @@ class IndicesScraper:
             raw_data = payload.get("data", [])
             ts_str = payload.get("timestamp")
             if ts_str:
-                parsed_ts = pd.to_datetime(str(ts_str)[:11], format="mixed", dayfirst=True, errors="coerce")
+                date_part = str(ts_str).strip().split()[0]
+                parsed_ts = pd.to_datetime(date_part, format="mixed", dayfirst=True, errors="coerce")
                 if pd.notna(parsed_ts):
                     today = parsed_ts.date()
         except Exception as exc:

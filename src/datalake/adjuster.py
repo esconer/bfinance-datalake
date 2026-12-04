@@ -76,8 +76,10 @@ class OHLCVAdjuster:
             sub["ActionType"] = "OTHER"
 
         sub["ExDate"] = pd.to_datetime(sub["ExDate"], errors="coerce").dt.normalize()
-        sub["DividendPerShareRs"] = pd.to_numeric(sub["DividendPerShareRs"], errors="coerce").fillna(0.0)
-        sub["ShareMultiplier"] = pd.to_numeric(sub["ShareMultiplier"], errors="coerce").fillna(1.0)
+        div_num = pd.to_numeric(sub["DividendPerShareRs"], errors="coerce").to_numpy(dtype=float)
+        sub["DividendPerShareRs"] = np.where(np.isfinite(div_num) & (div_num > 0.0), div_num, 0.0)
+        sm_num = pd.to_numeric(sub["ShareMultiplier"], errors="coerce").to_numpy(dtype=float)
+        sub["ShareMultiplier"] = np.where(np.isfinite(sm_num) & (sm_num > 0.0), sm_num, 1.0)
         sub = sub.dropna(subset=["ExDate"])
         if include_non_adjusting:
             keep_cols = [c for c in ("ExDate", "ActionType", "DividendPerShareRs", "ShareMultiplier", "subject", "Purpose") if c in sub.columns]
@@ -107,8 +109,17 @@ class OHLCVAdjuster:
         if df.empty:
             return df.copy()
 
-        out = df.sort_values("Date").reset_index(drop=True).copy()
-        out["Date"] = pd.to_datetime(out["Date"]).dt.normalize()
+        out = df.copy()
+        try:
+            out["Date"] = pd.to_datetime(out["Date"], errors="coerce")
+        except ValueError:
+            out["Date"] = pd.to_datetime(out["Date"], errors="coerce", utc=True)
+        if getattr(out["Date"].dt, "tz", None) is not None:
+            out["Date"] = out["Date"].dt.tz_localize(None)
+        out["Date"] = out["Date"].dt.normalize()
+        out = out.dropna(subset=["Date"]).sort_values("Date").reset_index(drop=True)
+        if out.empty:
+            return out
         out["Dividends"] = 0.0
         out["Stock Splits"] = 0.0
 
@@ -127,12 +138,11 @@ class OHLCVAdjuster:
                     if 0 <= idx < len(out):
                         if row["DividendPerShareRs"] > 0:
                             out.loc[idx, "Dividends"] += float(row["DividendPerShareRs"])
-                        if row["ShareMultiplier"] != 1.0:
+                        sm_val = float(row["ShareMultiplier"])
+                        if np.isfinite(sm_val) and sm_val > 0.0 and sm_val != 1.0:
                             cur_split = out.loc[idx, "Stock Splits"]
                             out.loc[idx, "Stock Splits"] = (
-                                float(row["ShareMultiplier"])
-                                if cur_split == 0.0
-                                else cur_split * float(row["ShareMultiplier"])
+                                sm_val if cur_split == 0.0 else cur_split * sm_val
                             )
             if include_future_splits:
                 future_splits = actions[(actions["ExDate"] > max_dt) & (actions["ShareMultiplier"] != 1.0)]
@@ -213,10 +223,11 @@ class OHLCVAdjuster:
         if auto_adjust:
             for col in ("Open", "High", "Low", "Close", "Last", "PrevClose"):
                 if col in out.columns:
-                    out[col] = np.round(out[col] * total_price_factor, 4)
+                    out[col] = np.round(pd.to_numeric(out[col], errors="coerce") * total_price_factor, 4)
+            safe_split = np.where(cum_split_factor > 0.0, cum_split_factor, np.nan)
             for vcol in ("Volume", "DeliverableQty"):
                 if vcol in out.columns:
-                    out[vcol] = (out[vcol] / cum_split_factor).round()
+                    out[vcol] = (pd.to_numeric(out[vcol], errors="coerce") / safe_split).round()
             if "Dividends" in out.columns:
                 out["Dividends"] = np.round(out["Dividends"] * cum_split_factor, 4)
 

@@ -1,15 +1,21 @@
 from __future__ import annotations
 
-from datetime import datetime
 import logging
 import sqlite3
+from datetime import datetime
 from typing import Any
+
 import numpy as np
 import pandas as pd
 
 from datalake.config import IST, LakeConfig
 from datalake.state import StateStore
-from datalake.storage import NUMERIC_FLOAT_COLS, read_table_safe, upsert_parquet_partition, write_parquet_atomic
+from datalake.storage import (
+    _is_numeric_col,
+    read_table_safe,
+    upsert_parquet_partition,
+    write_parquet_atomic,
+)
 from datalake.symbols import SymbolRenameResolver
 
 logger = logging.getLogger("datalake.doctor")
@@ -115,13 +121,25 @@ def unexplained_price_jumps(
     if "PrevClose" in work.columns:
         work["PrevClose"] = pd.to_numeric(work["PrevClose"], errors="coerce")
     work = work.dropna(subset=["Symbol", "Date", "Close"])
-    work = work[work["Close"] > 0.0]
+    work = work[np.isfinite(work["Close"]) & (work["Close"] > 0.0)]
     if work.empty:
         return pd.DataFrame(columns=cols)
 
     key_col = "InstrumentId" if (exchange.upper() == "BSE" and "InstrumentId" in work.columns) else "Symbol"
     work["_Key"] = work[key_col].astype(str).str.replace(r"\.0$", "", regex=True).str.strip().str.upper()
-    work = work.sort_values(["_Key", "Date"]).reset_index(drop=True)
+    if "Series" in work.columns:
+        work["_SeriesNorm"] = work["Series"].fillna("").astype(str).str.strip().str.upper()
+        work = (
+            work.sort_values(["_Key", "_SeriesNorm", "Date"], kind="mergesort")
+            .drop_duplicates(subset=["_Key", "_SeriesNorm", "Date"], keep="last")
+            .reset_index(drop=True)
+        )
+    else:
+        work = (
+            work.sort_values(["_Key", "Date"], kind="mergesort")
+            .drop_duplicates(subset=["_Key", "Date"], keep="last")
+            .reset_index(drop=True)
+        )
 
     # Build lookup of recorded corporate action dates per symbol/alias
     act_dates: dict[str, np.ndarray] = {}
@@ -148,8 +166,8 @@ def unexplained_price_jumps(
     prev_close = work["Close"].shift(1)
     days_diff = (work["Date"] - prev_dt).dt.days
     same_series = (
-        work["Series"].astype(str).str.strip().eq(work["Series"].astype(str).str.strip().shift(1))
-        if "Series" in work.columns
+        work["_SeriesNorm"].eq(work["_SeriesNorm"].shift(1))
+        if "_SeriesNorm" in work.columns
         else pd.Series(True, index=work.index)
     )
 
@@ -171,9 +189,8 @@ def unexplained_price_jumps(
         k = str(work.at[idx, "_Key"])
         dt = work.at[idx, "Date"].to_datetime64()
         known = act_dates.get(k)
-        if known is not None and len(known) > 0:
-            if np.any(np.abs(known - dt) <= win_ns):
-                continue
+        if known is not None and len(known) > 0 and np.any(np.abs(known - dt) <= win_ns):
+            continue
         exch_prev = float(work.at[idx, "PrevClose"]) if "PrevClose" in work.columns and pd.notna(work.at[idx, "PrevClose"]) else float("nan")
         p_raw = float(prev_close.at[idx])
         likely_missing = bool(np.isfinite(exch_prev) and exch_prev > 0 and (exch_prev / p_raw) < (1.0 - abs(drop_threshold)))
@@ -230,7 +247,7 @@ class LakeDoctor:
                 res = conn.execute("PRAGMA integrity_check;").fetchone()
                 if not res or res[0] != "ok":
                     raise sqlite3.DatabaseError("PRAGMA integrity_check failed")
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 logger.error("[Doctor] state.db corrupted (%s). Rebuilding from Parquet files!", exc)
                 if conn is not None:
                     conn.close()
@@ -269,7 +286,7 @@ class LakeDoctor:
                                 sort_cols=["Symbol", "Date", "ExpiryDate", "StrikePrice", "OptionType"],
                             )
                         pq_mo.unlink(missing_ok=True)
-                    except Exception as exc:
+                    except Exception as exc:  # noqa: BLE001
                         logger.warning("[Doctor] Failed migrating %s: %s", pq_mo.name, exc)
 
         _sym_targets = {
@@ -290,7 +307,7 @@ class LakeDoctor:
                 df = read_table_safe(pq_path)
                 if not isinstance(df, pd.DataFrame):
                     raise TypeError("Not a DataFrame")
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 logger.error("[Doctor] Corrupted Parquet file: %s (%s). Deleting for re-fetch.", pq_path, exc)
                 pq_path.unlink(missing_ok=True)
                 stats["corrupt_parquets_removed"] += 1
@@ -298,9 +315,10 @@ class LakeDoctor:
 
             if not df.empty:
                 modified = False
-                # 1. Domain Invariant: OHLC Geometry & Positive Close on Equity/F&O/Index files
+                # 1. Domain Invariant: OHLC Geometry, Positive Finite Close, & Non-Negative Volume/Turnover
                 if all(c in df.columns for c in ("Open", "High", "Low", "Close")):
-                    bad_close = pd.to_numeric(df["Close"], errors="coerce") <= 0
+                    close_num = pd.to_numeric(df["Close"], errors="coerce")
+                    bad_close = close_num.isna() | ~np.isfinite(close_num) | (close_num <= 0)
                     if bad_close.any():
                         df = df[~bad_close].copy()
                         modified = True
@@ -310,6 +328,13 @@ class LakeDoctor:
                         if not repaired.equals(df):
                             df = repaired
                             modified = True
+                        for vol_col in ("Volume", "TurnoverValue"):
+                            if vol_col in df.columns:
+                                v_num = pd.to_numeric(df[vol_col], errors="coerce")
+                                neg_mask = np.isfinite(v_num) & (v_num < 0)
+                                if neg_mask.any():
+                                    df[vol_col] = v_num.where(~neg_mask, np.nan)
+                                    modified = True
 
                 # 2. Domain Invariant: Shareholding percentage bounds (0..100%)
                 if "PromoterPct" in df.columns and "PublicPct" in df.columns:
@@ -321,15 +346,16 @@ class LakeDoctor:
                         modified = True
 
                 has_inf = any(
-                    pd.api.types.is_float_dtype(df[col]) and bool(np.isinf(df[col].to_numpy(dtype=float)).any())
+                    pd.api.types.is_float_dtype(df[col])
+                    and bool(np.isinf(df[col].to_numpy(dtype=float, na_value=np.nan)).any())
                     for col in df.columns
                 )
                 needs_schema_heal = (
                     modified
                     or has_inf
                     or any(
-                        col in df.columns and not pd.api.types.is_float_dtype(df[col])
-                        for col in NUMERIC_FLOAT_COLS
+                        _is_numeric_col(str(col)) and not pd.api.types.is_float_dtype(df[col])
+                        for col in df.columns
                     )
                     or df.columns.duplicated().any()
                 )
@@ -372,7 +398,8 @@ class LakeDoctor:
                     purge_below = 200 if yr >= 2016 else 1
             elif fname.startswith("nse_fo_"):
                 ds_name = "fo_eod_nse"
-                yr_str = fname.split("_")[2].split(".")[0]
+                fo_parts = fname.split("_")
+                yr_str = fo_parts[2].split(".")[0] if len(fo_parts) >= 3 else ""
                 if yr_str.isdigit():
                     yr = int(yr_str)
                     min_rows_for_full_day = 50 if yr >= 2002 else 1
@@ -542,7 +569,14 @@ class LakeDoctor:
             actions_cache: dict[str, pd.DataFrame] = {}
             for exch, act_name in (("NSE", "nse_corporate_actions.parquet"), ("BSE", "bse_corporate_actions.parquet")):
                 ap = self.cfg.root_dir / "actions" / act_name
-                actions_cache[exch] = read_table_safe(ap) if ap.exists() else pd.DataFrame()
+                if ap.exists():
+                    try:
+                        actions_cache[exch] = read_table_safe(ap)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("[Doctor Quality] Could not read %s (%s); proceeding without actions.", act_name, exc)
+                        actions_cache[exch] = pd.DataFrame()
+                else:
+                    actions_cache[exch] = pd.DataFrame()
 
             for exch in ("NSE", "BSE"):
                 prefix = f"{exch.lower()}_cm_"
@@ -554,7 +588,8 @@ class LakeDoctor:
                     yr_int = int(yr_str)
                     try:
                         df = read_table_safe(pq_path)
-                    except Exception:
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug("[Doctor Quality] Skipping unreadable %s: %s", pq_path.name, exc)
                         continue
                     if df.empty:
                         continue
@@ -592,12 +627,21 @@ class LakeDoctor:
                     if "Date" in df.columns and tail_key in df.columns:
                         tail_df = df.copy()
                         tail_df["_dt_sort"] = pd.to_datetime(tail_df["Date"], errors="coerce")
+                        tail_df["_tail_key"] = (
+                            tail_df[tail_key].astype(str).str.replace(r"\.0$", "", regex=True).str.strip().str.upper()
+                        )
+                        grp_cols = ["_tail_key"]
+                        drop_tmp = ["_dt_sort", "_tail_key"]
+                        if "Series" in tail_df.columns:
+                            tail_df["_tail_series"] = tail_df["Series"].fillna("").astype(str).str.strip().str.upper()
+                            grp_cols.append("_tail_series")
+                            drop_tmp.append("_tail_series")
                         prev_year_tail = (
                             tail_df.dropna(subset=["_dt_sort", tail_key])
-                            .sort_values([tail_key, "_dt_sort"])
-                            .groupby(tail_key, as_index=False)
+                            .sort_values([*grp_cols, "_dt_sort"])
+                            .groupby(grp_cols, as_index=False)
                             .tail(1)
-                            .drop(columns=["_dt_sort"])
+                            .drop(columns=drop_tmp)
                         )
 
         all_jumps = pd.concat(jump_frames, ignore_index=True) if jump_frames else pd.DataFrame()
@@ -611,7 +655,7 @@ class LakeDoctor:
             "equity_files_checked": files_checked,
             "vwap_unit_anomalies": len(vwap_anomalies),
             "vwap_anomaly_details": vwap_anomalies,
-            "unexplained_price_jumps": int(len(all_jumps)),
+            "unexplained_price_jumps": len(all_jumps),
             "likely_missing_actions": likely_missing,
             "jump_examples": all_jumps.head(max_jump_examples).to_dict("records") if not all_jumps.empty else [],
         }

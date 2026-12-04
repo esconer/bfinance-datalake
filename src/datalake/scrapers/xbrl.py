@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import date
 import logging
+import math
+from datetime import date
 from lxml import etree
 import pandas as pd
 
@@ -93,7 +94,8 @@ def _safe_float(v: object) -> float:
     if not s or s == "-":
         return float("nan")
     try:
-        return float(s)
+        val = float(s)
+        return val if math.isfinite(val) else float("nan")
     except (ValueError, TypeError):
         return float("nan")
 
@@ -348,7 +350,7 @@ class XBRLScraper:
             upsert_parquet_partition(
                 pd.DataFrame(rows),
                 target,
-                dedup_cols=["Symbol", "NatureOfReport", "PeriodType", "PeriodStart", "PeriodEnd"],
+                dedup_cols=["Symbol", "NatureOfReport", "PeriodType", "PeriodEnd"],
                 sort_cols=["Symbol", "PeriodEnd", "PeriodType", "FilingDate"],
             )
             return len(rows)
@@ -615,7 +617,8 @@ class XBRLScraper:
             if val is None or str(val).strip() in ("", "-", "NA", "null"):
                 return None
             try:
-                return float(str(val).replace(",", "").strip())
+                f = float(str(val).replace(",", "").strip())
+                return f if math.isfinite(f) else None
             except ValueError:
                 return None
 
@@ -723,9 +726,11 @@ class XBRLScraper:
                     if elem.get("sign") == "-":
                         val = -val
                     scale_attr = elem.get("scale")
-                    if scale_attr is not None:
-                        val *= 10 ** int(scale_attr)
-                except ValueError:
+                    if scale_attr is not None and str(scale_attr).strip():
+                        val *= 10 ** int(str(scale_attr).strip())
+                    if not math.isfinite(val):
+                        continue
+                except (ValueError, OverflowError):
                     continue
                 scaled = val if tag in UNSCALED_TAGS else round(val / 1e7, 4)
                 cinfo = contexts[cref]
@@ -875,9 +880,7 @@ class XBRLScraper:
         if symbol and not self.state.is_completed("nse_shareholding_symbol", symbol.strip().upper()):
             await self.sync_symbol_shareholding_nse(symbol)
 
-        scrip_str = str(scrip_code).strip()
-        if scrip_str.endswith(".0"):
-            scrip_str = scrip_str[:-2]
+        scrip_str = str(scrip_code).strip().removesuffix(".0")
 
         url = (
             f"https://api.bseindia.com/BseIndiaAPI/api/Corp_Shareholding_ng/w"
@@ -911,10 +914,10 @@ class XBRLScraper:
         for item in table:
             qtr_id = str(item.get("qtrid", item.get("nqtrid", "")))
             qtr_name = item.get("QtrName") or item.get("sQtrName")
-            sym = symbol or item.get("scripname") or item.get("Company_NAme") or str(scrip_code)
+            sym = symbol or item.get("scripname") or item.get("Company_NAme") or scrip_str
             xbrl_rel = item.get("XBRLAttachment")
             row_data = {
-                "ScripCode": str(scrip_code),
+                "ScripCode": scrip_str,
                 "Symbol": sym,
                 "QuarterId": qtr_id,
                 "QuarterEnd": qtr_name,
@@ -960,7 +963,7 @@ class XBRLScraper:
                         for nh in parsed["named_holders"]:
                             local_named.append({
                                 "Symbol": sym,
-                                "ScripCode": str(scrip_code),
+                                "ScripCode": scrip_str,
                                 "QuarterEnd": qtr_name,
                                 **nh,
                             })
@@ -980,7 +983,7 @@ class XBRLScraper:
                 dedup_cols=["ScripCode", "QuarterId"],
                 sort_cols=["ScripCode", "QuarterId"],
             )
-            self.state.record("bse_shareholding", str(scrip_code), "OK", len(rows))
+            self.state.record("bse_shareholding", scrip_str, "OK", len(rows))
         if named_rows:
             upsert_parquet_partition(
                 pd.DataFrame(named_rows),
@@ -1044,7 +1047,8 @@ class XBRLScraper:
                         fval = float(val_txt.replace(",", ""))
                         if elem.get("sign") == "-":
                             fval = -fval
-                        entry[key] = fval
+                        if math.isfinite(fval):
+                            entry[key] = fval
                     except ValueError:
                         pass
 

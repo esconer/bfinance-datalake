@@ -3,6 +3,8 @@ from __future__ import annotations
 import io
 import logging
 import re
+
+import numpy as np
 import pandas as pd
 
 from datalake.config import LakeConfig, today_ist
@@ -156,7 +158,11 @@ def _normalize_action_frame(df: pd.DataFrame) -> pd.DataFrame:
     out = df.copy()
     for col in ACTION_NUMERIC_COLS:
         if col in out.columns:
-            out[col] = pd.to_numeric(out[col], errors="coerce").astype("float64")
+            out[col] = (
+                pd.to_numeric(out[col], errors="coerce")
+                .replace([np.inf, -np.inf], np.nan)
+                .astype("float64")
+            )
         else:
             out[col] = pd.Series(
                 1.0 if col == "ShareMultiplier" else float("nan"),
@@ -197,6 +203,7 @@ class UniverseAndActionsScraper:
                     if resp.status_code == 200 and not resp.text.lstrip().startswith("<"):
                         df = pd.read_csv(io.StringIO(resp.text), on_bad_lines="skip")
                         df.columns = [c.strip() for c in df.columns]
+                        df = df.loc[:, [c for c in df.columns if not (c.startswith("Unnamed:") and df[c].isna().all())]]
                         write_parquet_atomic(df, target_path)
                         self.state.record("security_master", name, "OK", len(df), resp.content, fetch_url)
                         df_loaded = True
@@ -215,6 +222,7 @@ class UniverseAndActionsScraper:
                     names=["CompanyName", "OldSymbol", "NewSymbol", "ChangeDate"],
                     on_bad_lines="skip",
                 )
+                sc_df["CompanyName"] = sc_df["CompanyName"].astype(str).str.strip()
                 for c in ("OldSymbol", "NewSymbol"):
                     sc_df[c] = sc_df[c].astype(str).str.strip().str.upper()
                 sc_df["ChangeDate"] = pd.to_datetime(sc_df["ChangeDate"], format="%d-%b-%Y", errors="coerce")
@@ -373,13 +381,22 @@ class UniverseAndActionsScraper:
             b_resp = await self.http.get(ban_url, headers=ARCHIVE_HEADERS)
             if b_resp.status_code == 200 and not b_resp.text.lstrip().startswith("<"):
                 lines = [ln.strip() for ln in b_resp.text.splitlines() if ln.strip()]
-                syms = [
-                    ln.split(",")[-1].strip().upper()
-                    for ln in lines[1:]
-                    if "," in ln or ln.strip().isalpha()
-                ]
+                ban_date = pd.Timestamp(today_ist())
+                if lines:
+                    m_dt = re.search(r"(\d{1,2}-[A-Za-z]{3}-\d{4})", lines[0])
+                    if m_dt:
+                        parsed_ban_dt = pd.to_datetime(m_dt.group(1), format="%d-%b-%Y", errors="coerce")
+                        if pd.notna(parsed_ban_dt):
+                            ban_date = parsed_ban_dt
+                syms = []
+                for ln in lines[1:]:
+                    cand = ln.split(",")[-1].strip().upper() if "," in ln else ln.strip().upper()
+                    if not cand or cand in ("NIL", "NONE", "SYMBOL") or "NO SECURITIES" in cand:
+                        continue
+                    if re.match(r"^[A-Z0-9&_-]+$", cand):
+                        syms.append(cand)
                 ban_df = pd.DataFrame({
-                    "Date": [pd.Timestamp(today_ist())] * len(syms),
+                    "Date": [ban_date] * len(syms),
                     "Symbol": syms,
                 })
                 write_parquet_atomic(ban_df, self.cfg.root_dir / "derivatives" / "fo_ban_list.parquet")
@@ -455,9 +472,11 @@ class UniverseAndActionsScraper:
                 )
                 try:
                     resp = await self.http.get(url, headers=NSE_API_HEADERS, prime_nse=True)
-                    if resp.status_code != 200 or not isinstance(resp.json(), list):
+                    if resp.status_code != 200 or not resp.text.lstrip().startswith("["):
                         continue
                     rows = resp.json()
+                    if not isinstance(rows, list):
+                        continue
                     if not rows:
                         self.state.record(dataset, key, "HOLIDAY", source_url=url)
                         continue
