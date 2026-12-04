@@ -129,9 +129,9 @@ class UnifiedLakeEngine:
         with self._lock:
             self._raw_eq_cache.clear()
             self._mf_latest_cache = None
-            self._by_symbol.clear()
-            self._by_bse.clear()
-            self._by_isin.clear()
+            self._by_symbol = {}
+            self._by_bse = {}
+            self._by_isin = {}
             self._crosswalk_loaded = False
             self.adjuster = OHLCVAdjuster(self.root)
             self.resolver = self.adjuster.resolver
@@ -213,10 +213,31 @@ class UnifiedLakeEngine:
                 asyncio.run(pull_from_github_release(repo=repo, data_dir=lake_dir, token=token))
         return cls(lake_dir=lake_dir)
 
+    @staticmethod
+    def _vectorized_float_list(df: pd.DataFrame, *col_names: str | None) -> list[float | None]:
+        """Vectorize pd.to_numeric() once per column before iterating rows."""
+        series: pd.Series | None = None
+        for col in col_names:
+            if col and col in df.columns:
+                num = pd.to_numeric(df[col], errors="coerce")
+                series = num if series is None else series.where(series.notna(), num)
+        if series is None:
+            return [None] * len(df)
+        return [float(v) if pd.notna(v) else None for v in series.tolist()]
+
     def _ensure_crosswalk(self, use_unified_cache: bool = True) -> None:
         if self._crosswalk_loaded:
             return
-        self._crosswalk_loaded = True
+        with self._lock:
+            if self._crosswalk_loaded:
+                return
+            self._load_crosswalk_locked(use_unified_cache=use_unified_cache)
+            self._crosswalk_loaded = True
+
+    def _load_crosswalk_locked(self, use_unified_cache: bool = True) -> None:
+        new_by_symbol: dict[str, SecurityIdentity] = {}
+        new_by_bse: dict[str, SecurityIdentity] = {}
+        new_by_isin: dict[str, SecurityIdentity] = {}
 
         unified_path = self.root / "universe" / "security_master_unified.parquet"
         if use_unified_cache and unified_path.exists():
@@ -224,36 +245,49 @@ class UnifiedLakeEngine:
                 import json
                 udf = read_table_safe(unified_path)
                 if not udf.empty and {"symbol", "primary_exchange"}.issubset(udf.columns):
-                    for r in udf.to_dict("records"):
-                        sym = str(r.get("symbol") or "").strip().upper()
+                    n_rows = len(udf)
+                    syms = udf["symbol"].tolist()
+                    aliases_col = udf["aliases_json"].tolist() if "aliases_json" in udf.columns else [None] * n_rows
+                    bse_col = udf["bse_code"].tolist() if "bse_code" in udf.columns else [None] * n_rows
+                    isin_col = udf["isin"].tolist() if "isin" in udf.columns else [None] * n_rows
+                    name_col = udf["company_name"].tolist() if "company_name" in udf.columns else [None] * n_rows
+                    fv_col = self._vectorized_float_list(udf, "face_value")
+                    ind_col = udf["industry"].tolist() if "industry" in udf.columns else [None] * n_rows
+                    list_col = udf["listing_date"].tolist() if "listing_date" in udf.columns else [None] * n_rows
+                    exch_col = udf["primary_exchange"].tolist()
+                    for raw_sym, raw_aliases, raw_bse, raw_isin, raw_name, fv_val, raw_ind, raw_list, raw_exch in zip(
+                        syms, aliases_col, bse_col, isin_col, name_col, fv_col, ind_col, list_col, exch_col
+                    ):
+                        sym = str(raw_sym or "").strip().upper()
                         if not sym:
                             continue
-                        raw_aliases = r.get("aliases_json")
                         try:
                             aliases = tuple(json.loads(raw_aliases)) if raw_aliases else (sym,)
                         except Exception:
                             aliases = (sym,)
-                        bse_c = str(r.get("bse_code") or "").strip() or None
-                        isin_c = str(r.get("isin") or "").strip().upper() or None
-                        fv_val = pd.to_numeric(r.get("face_value"), errors="coerce")
+                        bse_c = str(raw_bse or "").strip() or None
+                        isin_c = str(raw_isin or "").strip().upper() or None
                         ident = SecurityIdentity(
                             symbol=sym,
                             bse_code=bse_c,
                             isin=isin_c,
-                            company_name=str(r.get("company_name") or "").strip() or None,
+                            company_name=str(raw_name or "").strip() or None,
                             aliases=aliases,
-                            face_value=float(fv_val) if pd.notna(fv_val) else None,
-                            industry=str(r.get("industry") or "").strip() or None,
-                            listing_date=str(r.get("listing_date") or "").strip() or None,
-                            primary_exchange=str(r.get("primary_exchange") or "NSE").strip().upper(),
+                            face_value=fv_val,
+                            industry=str(raw_ind or "").strip() or None,
+                            listing_date=str(raw_list or "").strip() or None,
+                            primary_exchange=str(raw_exch or "NSE").strip().upper(),
                         )
                         for al in aliases:
-                            if al not in self._by_symbol:
-                                self._by_symbol[al] = ident
-                        if bse_c and bse_c not in self._by_bse:
-                            self._by_bse[bse_c] = ident
-                        if isin_c and isin_c not in self._by_isin:
-                            self._by_isin[isin_c] = ident
+                            if al not in new_by_symbol:
+                                new_by_symbol[al] = ident
+                        if bse_c and bse_c not in new_by_bse:
+                            new_by_bse[bse_c] = ident
+                        if isin_c and isin_c not in new_by_isin:
+                            new_by_isin[isin_c] = ident
+                    self._by_symbol = new_by_symbol
+                    self._by_bse = new_by_bse
+                    self._by_isin = new_by_isin
                     return
             except Exception:
                 pass
@@ -265,24 +299,37 @@ class UnifiedLakeEngine:
         if pit_path.exists():
             pdf = read_table_safe(pit_path)
             if "Symbol" in pdf.columns and "Industry" in pdf.columns:
-                for r in pdf.dropna(subset=["Symbol", "Industry"]).to_dict("records"):
-                    sym_to_industry[str(r["Symbol"]).strip().upper()] = str(r["Industry"]).strip()
+                p_clean = pdf.dropna(subset=["Symbol", "Industry"])
+                for p_sym, p_ind in zip(p_clean["Symbol"].tolist(), p_clean["Industry"].tolist()):
+                    sym_to_industry[str(p_sym).strip().upper()] = str(p_ind).strip()
 
         isin_to_bse: dict[str, tuple[str, str, str | None, float | None]] = {}
-        bse_records: list[dict] = []
+        bse_parsed: list[tuple[str, str | None, str, str, str | None, float | None]] = []
         if bse_path.exists():
             bdf = read_table_safe(bse_path)
-            bse_records = bdf.to_dict("records")
-            for r in bse_records:
-                sc = str(r.get("SCRIP_CD") or "").strip()
-                if sc.endswith(".0"):
-                    sc = sc[:-2]
-                isin = str(r.get("ISIN_NUMBER") or "").strip().upper()
-                name = str(r.get("Scrip_Name") or r.get("scrip_id") or "").strip()
-                ind = str(r.get("INDUSTRY") or "").strip() or None
-                bse_fv = pd.to_numeric(r.get("FACE_VALUE") or r.get("FaceValue"), errors="coerce")
-                if isin and isin not in ("", "NA", "NAN", "NONE") and sc:
-                    isin_to_bse[isin] = (sc, name, ind, float(bse_fv) if pd.notna(bse_fv) else None)
+            if not bdf.empty:
+                n_bse = len(bdf)
+                sc_list = bdf["SCRIP_CD"].tolist() if "SCRIP_CD" in bdf.columns else [None] * n_bse
+                isin_list = bdf["ISIN_NUMBER"].tolist() if "ISIN_NUMBER" in bdf.columns else [None] * n_bse
+                sname_list = bdf["Scrip_Name"].tolist() if "Scrip_Name" in bdf.columns else [None] * n_bse
+                sid_list = bdf["scrip_id"].tolist() if "scrip_id" in bdf.columns else [None] * n_bse
+                ind_list = bdf["INDUSTRY"].tolist() if "INDUSTRY" in bdf.columns else [None] * n_bse
+                fv_list = self._vectorized_float_list(bdf, "FACE_VALUE", "FaceValue")
+                for raw_sc, raw_isin, raw_sname, raw_sid, raw_ind, bse_fv in zip(
+                    sc_list, isin_list, sname_list, sid_list, ind_list, fv_list
+                ):
+                    sc = str(raw_sc or "").strip()
+                    if sc.endswith(".0"):
+                        sc = sc[:-2]
+                    isin_s = str(raw_isin or "").strip().upper()
+                    isin_val = None if isin_s in ("", "NA", "NAN", "NONE") else isin_s
+                    name = str(raw_sname or raw_sid or "").strip()
+                    sym = str(raw_sid or raw_sname or sc).strip().upper()
+                    ind = str(raw_ind or "").strip() or None
+                    if isin_val and sc:
+                        isin_to_bse[isin_val] = (sc, name, ind, bse_fv)
+                    if sc:
+                        bse_parsed.append((sc, isin_val, sym, name or sym, ind, bse_fv))
 
         for nse_file in (
             "nse_equity_master.parquet",
@@ -296,6 +343,7 @@ class UnifiedLakeEngine:
             ndf = read_table_safe(nse_p)
             if ndf.empty:
                 continue
+            n_nse = len(ndf)
             isin_col = next((c for c in ndf.columns if "ISIN" in c.upper()), None)
             name_col = next((c for c in ndf.columns if "NAME" in c.upper()), None)
             fv_col = next((c for c in ndf.columns if "FACE" in c.upper()), None)
@@ -304,16 +352,22 @@ class UnifiedLakeEngine:
                 None,
             )
             sym_col = next((c for c in ndf.columns if c.strip().upper() in ("SYMBOL", "SECURITY", "SECURITY SYMBOL")), "SYMBOL")
-            for r in ndf.to_dict("records"):
-                sym = str(r.get(sym_col) or "").strip().upper()
+            sym_list = ndf[sym_col].tolist() if sym_col in ndf.columns else [None] * n_nse
+            isin_list = ndf[isin_col].tolist() if isin_col else [None] * n_nse
+            name_list = ndf[name_col].tolist() if name_col else [None] * n_nse
+            fv_list = self._vectorized_float_list(ndf, fv_col)
+            l_list = ndf[list_col].tolist() if list_col else [None] * n_nse
+            for raw_sym, raw_isin, raw_name, fv_val, raw_list in zip(
+                sym_list, isin_list, name_list, fv_list, l_list
+            ):
+                sym = str(raw_sym or "").strip().upper()
                 if not sym:
                     continue
-                isin = str(r.get(isin_col) or "").strip().upper() if isin_col else None
+                isin = str(raw_isin or "").strip().upper() if isin_col else None
                 if isin in ("", "NA", "NAN", "NONE"):
                     isin = None
-                name = str(r.get(name_col) or sym).strip() if name_col else sym
+                name = str(raw_name or sym).strip() if name_col else sym
                 bse_info = isin_to_bse.get(isin, (None, None, None, None)) if isin else (None, None, None, None)
-                fv_raw = pd.to_numeric(r.get(fv_col), errors="coerce") if fv_col else None
                 aliases = tuple(self.resolver.all_aliases(sym))
                 canon = aliases[0]
                 ident = SecurityIdentity(
@@ -322,47 +376,41 @@ class UnifiedLakeEngine:
                     isin=isin,
                     company_name=name,
                     aliases=aliases,
-                    face_value=float(fv_raw) if pd.notna(fv_raw) else bse_info[3],
+                    face_value=fv_val if fv_val is not None else bse_info[3],
                     industry=sym_to_industry.get(canon) or bse_info[2],
-                    listing_date=str(r.get(list_col) or "").strip() or None if list_col else None,
+                    listing_date=str(raw_list or "").strip() or None if list_col else None,
                 )
                 for al in aliases:
-                    if al not in self._by_symbol:
-                        self._by_symbol[al] = ident
-                if bse_info[0] and bse_info[0] not in self._by_bse:
-                    self._by_bse[bse_info[0]] = ident
-                if isin and isin not in self._by_isin:
-                    self._by_isin[isin] = ident
+                    if al not in new_by_symbol:
+                        new_by_symbol[al] = ident
+                if bse_info[0] and bse_info[0] not in new_by_bse:
+                    new_by_bse[bse_info[0]] = ident
+                if isin and isin not in new_by_isin:
+                    new_by_isin[isin] = ident
 
-        for r in bse_records:
-            sc = str(r.get("SCRIP_CD") or "").strip()
-            if sc.endswith(".0"):
-                sc = sc[:-2]
-            if not sc or sc in self._by_bse:
+        for sc, isin, sym, name, ind, bse_fv in bse_parsed:
+            if sc in new_by_bse:
                 continue
-            isin = str(r.get("ISIN_NUMBER") or "").strip().upper()
-            if isin in ("", "NA", "NAN", "NONE"):
-                isin = None
-            sym = str(r.get("scrip_id") or r.get("Scrip_Name") or sc).strip().upper()
-            name = str(r.get("Scrip_Name") or sym).strip()
-            ind = str(r.get("INDUSTRY") or "").strip() or None
-            bse_fv = pd.to_numeric(r.get("FACE_VALUE") or r.get("FaceValue"), errors="coerce")
             ident = SecurityIdentity(
                 symbol=sym,
                 bse_code=sc,
                 isin=isin,
                 company_name=name,
                 aliases=(sym,),
-                face_value=float(bse_fv) if pd.notna(bse_fv) else None,
+                face_value=bse_fv,
                 industry=ind,
                 listing_date=None,
                 primary_exchange="BSE",
             )
-            self._by_bse[sc] = ident
-            if sym not in self._by_symbol:
-                self._by_symbol[sym] = ident
-            if isin and isin not in self._by_isin:
-                self._by_isin[isin] = ident
+            new_by_bse[sc] = ident
+            if sym not in new_by_symbol:
+                new_by_symbol[sym] = ident
+            if isin and isin not in new_by_isin:
+                new_by_isin[isin] = ident
+
+        self._by_symbol = new_by_symbol
+        self._by_bse = new_by_bse
+        self._by_isin = new_by_isin
 
     @staticmethod
     def _strip_exchange_tag(query: str | int) -> tuple[str, str | None]:
@@ -395,19 +443,26 @@ class UnifiedLakeEngine:
 
     def resolve(self, query: str | int) -> SecurityIdentity:
         """Resolve any NSE symbol, old renamed symbol, BSE 6-digit code, or 12-char ISIN into a unified identity."""
-        self._ensure_crosswalk()
+        with self._lock:
+            if not self._crosswalk_loaded:
+                self._load_crosswalk_locked(use_unified_cache=True)
+                self._crosswalk_loaded = True
+            by_symbol = self._by_symbol
+            by_bse = self._by_bse
+            by_isin = self._by_isin
+            resolver = self.resolver
         q, tag_exch = self._strip_exchange_tag(query)
 
-        if q in self._by_symbol:
-            return self._by_symbol[q]
-        if q in self._by_bse:
-            return self._by_bse[q]
-        if q in self._by_isin:
-            return self._by_isin[q]
+        if q in by_symbol:
+            return by_symbol[q]
+        if q in by_bse:
+            return by_bse[q]
+        if q in by_isin:
+            return by_isin[q]
 
-        aliases = tuple(self.resolver.all_aliases(q))
-        if aliases[0] in self._by_symbol:
-            return self._by_symbol[aliases[0]]
+        aliases = tuple(resolver.all_aliases(q))
+        if aliases[0] in by_symbol:
+            return by_symbol[aliases[0]]
         is_bse_num = q.isdigit() and len(q) == 6
         return SecurityIdentity(
             symbol=aliases[0],
@@ -452,6 +507,16 @@ class UnifiedLakeEngine:
                         df = df[df[col].astype(str).str.strip() == str(val)]
                 elif op == "in":
                     df = df[df[col].astype(str).str.strip().isin({str(v) for v in val})]
+                elif op == ">=":
+                    if isinstance(val, (pd.Timestamp, date)):
+                        df = df[pd.to_datetime(df[col], errors="coerce").dt.normalize() >= _to_naive_timestamp(val)]
+                    else:
+                        df = df[df[col] >= val]
+                elif op == "<=":
+                    if isinstance(val, (pd.Timestamp, date)):
+                        df = df[pd.to_datetime(df[col], errors="coerce").dt.normalize() <= _to_naive_timestamp(val)]
+                    else:
+                        df = df[df[col] <= val]
         return df
 
     _EQUITY_SERIES_PRIORITY = {"EQ": 0, "BE": 1, "BZ": 2, "SM": 3, "ST": 4, "BL": 5}
@@ -914,25 +979,77 @@ class UnifiedLakeEngine:
         end: str | date | None = None,
     ) -> pd.DataFrame:
         """Return 30-year Nifty Index Spot OHLC + Total Return Index (TRI) + P/E, P/B, DivYield."""
-        p_bulk = self.root / "indices" / "nifty_30y_ohlc_tri_pe.parquet"
-        clean_idx = index_name.strip().upper()
-        df = self._read_filtered_parquet(p_bulk, filters=[("IndexName", "==", clean_idx)])
+        s_dt = _to_naive_timestamp(start) if start is not None else None
+        e_dt = _to_naive_timestamp(end) if end is not None else None
+        if s_dt is not None and e_dt is not None and s_dt > e_dt:
+            return pd.DataFrame()
 
-        # Also check recent ind_close_all_*.parquet for either non-bulk indices or newer daily bars
+        raw_idx = index_name.strip()
+        clean_idx = raw_idx.upper()
+        date_filters: list[tuple] = []
+        if s_dt is not None:
+            date_filters.append(("Date", ">=", s_dt))
+        if e_dt is not None:
+            date_filters.append(("Date", "<=", e_dt))
+
+        p_bulk = self.root / "indices" / "nifty_30y_ohlc_tri_pe.parquet"
+        df = self._read_filtered_parquet(p_bulk, filters=[("IndexName", "==", clean_idx), *date_filters])
+
+        # Also check recent ind_close_all_*.parquet with PyArrow predicate pushdown
         idx_dir = self.root / "indices"
         if idx_dir.exists():
             max_bulk_dt = pd.to_datetime(df["Date"]).max() if not df.empty else pd.Timestamp("1990-01-01")
-            files = sorted(idx_dir.glob("ind_close_all_*.parquet"))
-            if not df.empty:
-                files = [f for f in files if f.stem.split("_")[-1].isdigit() and int(f.stem.split("_")[-1]) >= max_bulk_dt.year]
+            min_yr = max(max_bulk_dt.year if not df.empty else 0, s_dt.year if s_dt is not None else 0)
+            max_yr = e_dt.year if e_dt is not None else 9999
+            files = []
+            for f in sorted(idx_dir.glob("ind_close_all_*.parquet")):
+                tail = f.stem.split("_")[-1]
+                if tail.isdigit():
+                    yr = int(tail)
+                    if yr < min_yr or yr > max_yr:
+                        continue
+                elif not df.empty:
+                    continue
+                files.append(f)
+
+            name_candidates = list(dict.fromkeys([
+                clean_idx,
+                raw_idx,
+                raw_idx.title(),
+                *(["Nifty " + clean_idx[6:]] if clean_idx.startswith("NIFTY ") else []),
+            ]))
+            snap_filters: list[tuple] = [("IndexName", "in", name_candidates), *date_filters]
             snap_frames = []
             for f in files:
-                idf = read_table_safe(f)
-                if not idf.empty and "IndexName" in idf.columns:
-                    sub = idf[idf["IndexName"].astype(str).str.strip().str.upper() == clean_idx].copy()
-                    if not sub.empty:
-                        sub["IndexName"] = clean_idx
-                        snap_frames.append(sub)
+                sub = self._read_filtered_parquet(f, filters=snap_filters)
+                if sub.empty:
+                    # Fallback for unusual casing/whitespace or string-typed Date column
+                    exact: list[str] = []
+                    used_parquet_col_scan = False
+                    if HAS_PARQUET:
+                        try:
+                            try:
+                                names_df = pd.read_parquet(f, columns=["IndexName"], filters=date_filters or None)
+                            except Exception:
+                                names_df = pd.read_parquet(f, columns=["IndexName"])
+                            used_parquet_col_scan = True
+                            if not names_df.empty:
+                                exact = [
+                                    n for n in names_df["IndexName"].dropna().unique()
+                                    if str(n).strip().upper() == clean_idx
+                                ]
+                        except Exception:
+                            used_parquet_col_scan = False
+                    if exact:
+                        sub = self._read_filtered_parquet(f, filters=[("IndexName", "in", exact), *date_filters])
+                    elif not used_parquet_col_scan:
+                        idf = read_table_safe(f)
+                        if not idf.empty and "IndexName" in idf.columns:
+                            sub = idf[idf["IndexName"].astype(str).str.strip().str.upper() == clean_idx].copy()
+                if not sub.empty:
+                    sub = sub.copy()
+                    sub["IndexName"] = clean_idx
+                    snap_frames.append(sub)
             if snap_frames:
                 snap_df = pd.concat(snap_frames, ignore_index=True)
                 df = pd.concat([df, snap_df], ignore_index=True) if not df.empty else snap_df
@@ -940,10 +1057,10 @@ class UnifiedLakeEngine:
         if df.empty:
             return df
         df["Date"] = pd.to_datetime(df["Date"]).dt.normalize()
-        if start is not None:
-            df = df[df["Date"] >= _to_naive_timestamp(start)]
-        if end is not None:
-            df = df[df["Date"] <= _to_naive_timestamp(end)]
+        if s_dt is not None:
+            df = df[df["Date"] >= s_dt]
+        if e_dt is not None:
+            df = df[df["Date"] <= e_dt]
         return df.sort_values("Date").drop_duplicates(subset=["Date"], keep="first").reset_index(drop=True)
 
     def all_indices(self) -> pd.DataFrame:
@@ -1184,13 +1301,15 @@ class UnifiedLakeEngine:
                 pass
         return res
 
-    def _compute_live_screener_df(self) -> pd.DataFrame:
+    def _compute_live_screener_df(self, symbol: str | None = None) -> pd.DataFrame:
         eq_dir = self.root / "equities"
         if not eq_dir.exists() or not list(eq_dir.glob("nse_cm_*.parquet")):
             return pd.DataFrame()
         has_fin = (self.root / "fundamentals" / "xbrl_financials.parquet").exists()
         has_shp = (self.root / "shareholding" / "nse_shareholding_summary.parquet").exists()
         has_shp_bse = (self.root / "shareholding" / "bse_shareholding_history.parquet").exists()
+        sym_where = f"WHERE Symbol = '{_escape_sql_literal(symbol)}'" if symbol is not None else ""
+        sym_and = f"AND Symbol = '{_escape_sql_literal(symbol)}'" if symbol is not None else ""
 
         fin_cols_available = set()
         if has_fin:
@@ -1212,7 +1331,7 @@ class UnifiedLakeEngine:
                         PARTITION BY Symbol, PeriodEnd
                         ORDER BY CASE WHEN LOWER(CAST(NatureOfReport AS VARCHAR)) LIKE '%consolidated%' THEN 1 ELSE 0 END DESC
                     ) AS fn_rn
-                FROM financials WHERE PeriodType = 'Quarterly'
+                FROM financials WHERE PeriodType = 'Quarterly' {sym_and}
             ),
             latest_bs AS (
                 SELECT Symbol,
@@ -1229,7 +1348,7 @@ class UnifiedLakeEngine:
                                      CASE WHEN LOWER(CAST(NatureOfReport AS VARCHAR)) LIKE '%consolidated%' THEN 1 ELSE 0 END DESC
                         ) AS bs_rn
                     FROM financials
-                    WHERE Reserves_Cr IS NOT NULL
+                    WHERE Reserves_Cr IS NOT NULL {sym_and}
                 ) WHERE bs_rn = 1
             ),
             ttm_fin AS (
@@ -1268,14 +1387,14 @@ class UnifiedLakeEngine:
         def _shp_col(name: str) -> str:
             return name if name in shp_cols_available else f"CAST(NULL AS DOUBLE) AS {name}"
 
-        bse_shares_cte = """
+        bse_shares_cte = f"""
             , latest_bse_shares AS (
                 SELECT Symbol, TotalShares AS BSE_TotalShares
                 FROM (
                     SELECT Symbol, TotalShares,
                            ROW_NUMBER() OVER (PARTITION BY Symbol ORDER BY TRY_CAST(QuarterId AS BIGINT) DESC) AS rn
                     FROM shareholding_bse
-                    WHERE TotalShares IS NOT NULL AND TotalShares > 0
+                    WHERE TotalShares IS NOT NULL AND TotalShares > 0 {sym_and}
                 ) WHERE rn = 1
             )
         """ if has_shp_bse else ""
@@ -1293,7 +1412,7 @@ class UnifiedLakeEngine:
                     {tot_sh_expr}
                 FROM (
                     SELECT *, ROW_NUMBER() OVER (PARTITION BY Symbol ORDER BY QuarterEnd DESC) AS rn
-                    FROM shareholding
+                    FROM shareholding {sym_where}
                 ) s {bse_sh_join} WHERE s.rn = 1
             )
         """ if has_shp else ""
@@ -1324,7 +1443,7 @@ class UnifiedLakeEngine:
                         PARTITION BY Symbol, Date
                         ORDER BY CASE Series WHEN 'EQ' THEN 0 WHEN 'BE' THEN 1 WHEN 'BZ' THEN 2 WHEN 'SM' THEN 3 WHEN 'ST' THEN 4 ELSE 9 END
                     ) AS sr_rn
-                FROM equities_nse
+                FROM equities_nse {sym_where}
             ),
             recent_eq AS (
                 SELECT
@@ -1346,6 +1465,23 @@ class UnifiedLakeEngine:
             ORDER BY e.Volume DESC NULLS LAST
         """)
 
+    def _query_df_with_duck(self, df: pd.DataFrame, table_name: str, query: str) -> pd.DataFrame:
+        """Run a DuckDB query against an in-memory DataFrame, reusing `self._duck` when active."""
+        with self._lock:
+            if self._duck is not None:
+                cur = self._duck.cursor()
+                cur.register(table_name, df)
+                try:
+                    return cur.execute(query).df()
+                finally:
+                    try:
+                        cur.unregister(table_name)
+                    except Exception:
+                        pass
+        with duckdb.connect(":memory:") as con:
+            con.register(table_name, df)
+            return con.execute(query).df()
+
     def screener(self, sql_filter: str | None = None) -> pd.DataFrame:
         """Query latest market screener snapshot locally or compute cross-sectional view on the fly."""
         snap_path = self.root / "snapshots" / "market_screener_latest.parquet"
@@ -1356,16 +1492,18 @@ class UnifiedLakeEngine:
         if base_df.empty or not sql_filter:
             return base_df
         if HAS_DUCKDB and duckdb is not None:
-            with duckdb.connect(":memory:") as con:
-                con.register("_snap", base_df)
-                return con.execute(f"SELECT * FROM _snap {where}").df()
+            return self._query_df_with_duck(base_df, "_snap", f"SELECT * FROM _snap {where}")
         return base_df
 
     def _screener_row_for_symbol(self, symbol: str | int) -> "pd.Series | None":
-        """Return the first screener row for `symbol` using a safely escaped SQL literal."""
+        """Return the first screener row for `symbol` pushing Symbol filter directly into DuckDB."""
         esc = _escape_sql_literal(symbol)
         try:
-            scr = self.screener(f"Symbol = '{esc}'")
+            snap_path = self.root / "snapshots" / "market_screener_latest.parquet"
+            if snap_path.exists():
+                scr = self.sql(f"SELECT * FROM read_parquet('{snap_path.as_posix()}') WHERE Symbol = '{esc}' LIMIT 1")
+            else:
+                scr = self._compute_live_screener_df(symbol=esc)
             if not scr.empty:
                 return scr.iloc[0]
         except Exception:
@@ -1389,9 +1527,7 @@ class UnifiedLakeEngine:
             return base
         order_by = spec.get("order_by")
         if order_by and HAS_DUCKDB and duckdb is not None:
-            with duckdb.connect(":memory:") as con:
-                con.register("_scr_sub", base)
-                return con.execute(f"SELECT * FROM _scr_sub ORDER BY {order_by}").df()
+            return self._query_df_with_duck(base, "_scr_sub", f"SELECT * FROM _scr_sub ORDER BY {order_by}")
         return base
 
     def custom_ratios(self, query: str | int, as_of: str | date | None = None) -> dict[str, Any]:
@@ -2127,6 +2263,81 @@ class UnifiedLakeEngine:
         self.reload()
         return {"files_clustered_by_symbol_date": reclustered}
 
+    def _ensure_duck_locked(self) -> None:
+        """Initialize `self._duck` and auto-register Parquet views. Caller must hold `self._lock`."""
+        if self._duck is not None:
+            return
+        self._duck = duckdb.connect(":memory:")
+        views = {
+            "equities_nse": "equities/nse_cm_*.parquet",
+            "equities_bse": "equities/bse_cm_*.parquet",
+            "fo_nse": "derivatives/nse_fo_*.parquet",
+            "fo_bse": "derivatives/bse_fo_*.parquet",
+            "fo_ban_list": "derivatives/fo_ban_list.parquet",
+            "indices": "indices/nifty_30y_ohlc_tri_pe.parquet",
+            "indices_daily": "indices/ind_close_all_*.parquet",
+            "all_indices": "indices/all_indices_snapshot.parquet",
+            "index_constituents_live": "indices/index_constituents_live.parquet",
+            "nifty_constituents_pit": "universe/nifty_constituents_pit.parquet",
+            "market_universe": "universe/nse_market_universe.parquet",
+            "etfs": "universe/nse_etf_master.parquet",
+            "sme_master": "universe/nse_sme_master.parquet",
+            "delisted_master": "universe/nse_delisted_master.parquet",
+            "symbol_changes": "universe/nse_symbol_changes.parquet",
+            "financials": "fundamentals/xbrl_financials.parquet",
+            "shareholding": "shareholding/nse_shareholding_summary.parquet",
+            "shareholding_bse": "shareholding/bse_shareholding_history.parquet",
+            "named_holders": "shareholding/named_shareholders.parquet",
+            "actions_nse": "actions/nse_corporate_actions.parquet",
+            "actions_bse": "actions/bse_corporate_actions.parquet",
+            "board_meetings": "actions/upcoming_board_meetings.parquet",
+            "mutual_funds": "mutual_funds/amfi_nav_*.parquet",
+            "amfi_monthly_aum": "mutual_funds/amfi_monthly_aum.parquet",
+            "deals": "deals/bulk_block_deals.parquet",
+            "short_selling": "deals/short_selling.parquet",
+            "insider_pit": "deals/insider_trading_pit.parquet",
+            "participant_oi": "flows/fao_participant_oi_*.parquet",
+            "participant_vol": "flows/fao_participant_vol_*.parquet",
+            "fii_dii": "flows/cash_fii_dii_flows.parquet",
+            "fpi_monthly_flows": "flows/fpi_monthly_flows.parquet",
+            "annual_reports": "documents/annual_reports.parquet",
+            "concalls": "documents/concalls_and_filings.parquet",
+            "fx_rates": "macro/fx_rates_inr.parquet",
+            "macro_rates": "macro/india_macro_rates.parquet",
+        }
+        for view_name, glob_pat in views.items():
+            matches = list(self.root.glob(glob_pat))
+            if matches:
+                full_glob = str((self.root / glob_pat).as_posix())
+                if view_name in ("participant_oi", "participant_vol"):
+                    try:
+                        desc_rows = self._duck.execute(
+                            f"DESCRIBE SELECT * FROM read_parquet('{full_glob}', union_by_name=true)"
+                        ).fetchall()
+                        numeric_set = set(_PARTICIPANT_NUMERIC_COLS)
+                        select_parts = []
+                        for row in desc_rows:
+                            col_name = str(row[0])
+                            if col_name.strip().lower().startswith("unnamed:"):
+                                continue
+                            q_col = '"' + col_name.replace('"', '""') + '"'
+                            if col_name in numeric_set:
+                                select_parts.append(
+                                    f"TRY_CAST(REPLACE(TRIM(CAST({q_col} AS VARCHAR)), ',', '') AS DOUBLE) AS {q_col}"
+                                )
+                            else:
+                                select_parts.append(q_col)
+                        proj = ", ".join(select_parts) if select_parts else "*"
+                        self._duck.execute(
+                            f"CREATE OR REPLACE VIEW {view_name} AS SELECT {proj} FROM read_parquet('{full_glob}', union_by_name=true);"
+                        )
+                        continue
+                    except Exception:
+                        pass
+                self._duck.execute(
+                    f"CREATE OR REPLACE VIEW {view_name} AS SELECT * FROM read_parquet('{full_glob}', union_by_name=true);"
+                )
+
     def sql(self, query: str) -> pd.DataFrame:
         """
         Run zero-copy analytical SQL directly across all Parquet datasets using DuckDB.
@@ -2136,78 +2347,8 @@ class UnifiedLakeEngine:
         if not HAS_DUCKDB:
             raise RuntimeError("Install duckdb (`uv add duckdb`) to run zero-copy SQL queries over Parquet.")
         with self._lock:
-            if self._duck is None:
-                self._duck = duckdb.connect(":memory:")
-                views = {
-                    "equities_nse": "equities/nse_cm_*.parquet",
-                    "equities_bse": "equities/bse_cm_*.parquet",
-                    "fo_nse": "derivatives/nse_fo_*.parquet",
-                    "fo_bse": "derivatives/bse_fo_*.parquet",
-                    "fo_ban_list": "derivatives/fo_ban_list.parquet",
-                    "indices": "indices/nifty_30y_ohlc_tri_pe.parquet",
-                    "indices_daily": "indices/ind_close_all_*.parquet",
-                    "all_indices": "indices/all_indices_snapshot.parquet",
-                    "index_constituents_live": "indices/index_constituents_live.parquet",
-                    "nifty_constituents_pit": "universe/nifty_constituents_pit.parquet",
-                    "market_universe": "universe/nse_market_universe.parquet",
-                    "etfs": "universe/nse_etf_master.parquet",
-                    "sme_master": "universe/nse_sme_master.parquet",
-                    "delisted_master": "universe/nse_delisted_master.parquet",
-                    "symbol_changes": "universe/nse_symbol_changes.parquet",
-                    "financials": "fundamentals/xbrl_financials.parquet",
-                    "shareholding": "shareholding/nse_shareholding_summary.parquet",
-                    "shareholding_bse": "shareholding/bse_shareholding_history.parquet",
-                    "named_holders": "shareholding/named_shareholders.parquet",
-                    "actions_nse": "actions/nse_corporate_actions.parquet",
-                    "actions_bse": "actions/bse_corporate_actions.parquet",
-                    "board_meetings": "actions/upcoming_board_meetings.parquet",
-                    "mutual_funds": "mutual_funds/amfi_nav_*.parquet",
-                    "amfi_monthly_aum": "mutual_funds/amfi_monthly_aum.parquet",
-                    "deals": "deals/bulk_block_deals.parquet",
-                    "short_selling": "deals/short_selling.parquet",
-                    "insider_pit": "deals/insider_trading_pit.parquet",
-                    "participant_oi": "flows/fao_participant_oi_*.parquet",
-                    "participant_vol": "flows/fao_participant_vol_*.parquet",
-                    "fii_dii": "flows/cash_fii_dii_flows.parquet",
-                    "fpi_monthly_flows": "flows/fpi_monthly_flows.parquet",
-                    "annual_reports": "documents/annual_reports.parquet",
-                    "concalls": "documents/concalls_and_filings.parquet",
-                    "fx_rates": "macro/fx_rates_inr.parquet",
-                    "macro_rates": "macro/india_macro_rates.parquet",
-                }
-                for view_name, glob_pat in views.items():
-                    matches = list(self.root.glob(glob_pat))
-                    if matches:
-                        full_glob = str((self.root / glob_pat).as_posix())
-                        if view_name in ("participant_oi", "participant_vol"):
-                            try:
-                                desc_rows = self._duck.execute(
-                                    f"DESCRIBE SELECT * FROM read_parquet('{full_glob}', union_by_name=true)"
-                                ).fetchall()
-                                numeric_set = set(_PARTICIPANT_NUMERIC_COLS)
-                                select_parts = []
-                                for row in desc_rows:
-                                    col_name = str(row[0])
-                                    if col_name.strip().lower().startswith("unnamed:"):
-                                        continue
-                                    q_col = '"' + col_name.replace('"', '""') + '"'
-                                    if col_name in numeric_set:
-                                        select_parts.append(
-                                            f"TRY_CAST(REPLACE(TRIM(CAST({q_col} AS VARCHAR)), ',', '') AS DOUBLE) AS {q_col}"
-                                        )
-                                    else:
-                                        select_parts.append(q_col)
-                                proj = ", ".join(select_parts) if select_parts else "*"
-                                self._duck.execute(
-                                    f"CREATE OR REPLACE VIEW {view_name} AS SELECT {proj} FROM read_parquet('{full_glob}', union_by_name=true);"
-                                )
-                                continue
-                            except Exception:
-                                pass
-                        self._duck.execute(
-                            f"CREATE OR REPLACE VIEW {view_name} AS SELECT * FROM read_parquet('{full_glob}', union_by_name=true);"
-                        )
-        return self._duck.cursor().execute(query).df()
+            self._ensure_duck_locked()
+            return self._duck.cursor().execute(query).df()
 
 
 class LakeTicker:

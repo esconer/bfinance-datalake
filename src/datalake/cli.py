@@ -159,13 +159,23 @@ async def run_backfill(
                 macro = MacroScraper(http, state, cfg)
 
                 async def _call_macro_method(meth) -> None:
-                    sig = inspect.signature(meth)
                     cand_kwargs = {
                         "start_year": start.year,
                         "start_date": start,
                         "end_date": end,
                         "force": force,
                     }
+                    try:
+                        sig = inspect.signature(meth)
+                    except (TypeError, ValueError):
+                        await meth(start_year=start.year)
+                        return
+                    if any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD
+                        for p in sig.parameters.values()
+                    ):
+                        await meth(start_year=start.year)
+                        return
                     accepted = {k: v for k, v in cand_kwargs.items() if k in sig.parameters}
                     await meth(**accepted)
 

@@ -4,6 +4,7 @@ import gc
 import io
 import math
 import os
+import re
 import time
 import uuid
 from pathlib import Path
@@ -157,16 +158,23 @@ def _coerce_numeric_series(s: pd.Series, default_val: float | None = None) -> pd
     return res
 
 
+_ISO_TZ_SUFFIX_RE = re.compile(r"(?<=\d)(?:[Zz]|[+-]\d{2}:?\d{2})$")
+
+
 def _strip_tz_to_naive(s: pd.Series) -> pd.Series:
     """Convert a datetime/tz-aware/mixed temporal series to tz-naive datetime64[ns]."""
     if isinstance(s.dtype, pd.DatetimeTZDtype):
         return s.dt.tz_localize(None)
     if pd.api.types.is_datetime64_any_dtype(s):
         return s
+
     # Mixed tz-aware / tz-naive / string timestamps: strip per-element tz preserving wall-clock date
     def _strip_elem(v: object) -> object:
         if v is None or v is pd.NA:
             return pd.NaT
+        if isinstance(v, str):
+            sv = v.strip()
+            return _ISO_TZ_SUFFIX_RE.sub("", sv) if ("T" in sv or ":" in sv) else sv
         if isinstance(v, pd.Timestamp):
             return v.tz_localize(None) if v.tzinfo is not None else v
         if hasattr(v, "tzinfo") and getattr(v, "tzinfo", None) is not None:
@@ -174,7 +182,19 @@ def _strip_tz_to_naive(s: pd.Series) -> pd.Series:
         return v
 
     cleaned = s.map(_strip_elem)
-    return pd.to_datetime(cleaned, format="mixed", errors="coerce")
+    res = pd.to_datetime(cleaned, format="mixed", errors="coerce")
+    if isinstance(res.dtype, pd.DatetimeTZDtype):
+        return res.dt.tz_localize(None)
+    if pd.api.types.is_datetime64_any_dtype(res):
+        return res
+    # Mixed ISO tz-offset strings + naive strings/NaT yield object dtype on pandas 2.2:
+    # strip tzinfo from the parsed Timestamp/datetime elements preserving wall-clock date.
+    res2 = pd.to_datetime(res.map(_strip_elem), errors="coerce")
+    if isinstance(res2.dtype, pd.DatetimeTZDtype):
+        return res2.dt.tz_localize(None)
+    if pd.api.types.is_datetime64_any_dtype(res2):
+        return res2
+    return pd.to_datetime(s, errors="coerce", utc=True).dt.tz_localize(None)
 
 
 def sanitize_for_parquet(df: pd.DataFrame) -> pd.DataFrame:
@@ -282,15 +302,54 @@ def upsert_parquet_partition(
         existing_df = read_table_safe(target_path)
         if existing_df.columns.duplicated().any():
             existing_df = existing_df.loc[:, ~existing_df.columns.duplicated()].copy()
-        new_clean = new_df.loc[:, ~new_df.columns.duplicated()].copy() if new_df.columns.duplicated().any() else new_df.copy()
+        new_clean = sanitize_for_parquet(new_df)
         # Harmonize temporal columns when one side is datetime/tz-aware and the other is string/tz-aware
+        harmonized_dt_cols: set[str] = set()
         for col in set(existing_df.columns) & set(new_clean.columns):
             ex_dt = pd.api.types.is_datetime64_any_dtype(existing_df[col]) or isinstance(existing_df[col].dtype, pd.DatetimeTZDtype)
             nw_dt = pd.api.types.is_datetime64_any_dtype(new_clean[col]) or isinstance(new_clean[col].dtype, pd.DatetimeTZDtype)
             if ex_dt or nw_dt:
-                existing_df[col] = _strip_tz_to_naive(existing_df[col])
-                new_clean[col] = _strip_tz_to_naive(new_clean[col])
-        combined = sanitize_for_parquet(pd.concat([existing_df, new_clean], ignore_index=True))
+                harmonized_dt_cols.add(col)
+                if not pd.api.types.is_datetime64_any_dtype(existing_df[col]) or isinstance(existing_df[col].dtype, pd.DatetimeTZDtype):
+                    existing_df[col] = _strip_tz_to_naive(existing_df[col])
+                if not pd.api.types.is_datetime64_any_dtype(new_clean[col]) or isinstance(new_clean[col].dtype, pd.DatetimeTZDtype):
+                    new_clean[col] = _strip_tz_to_naive(new_clean[col])
+        # Fast-check ALL existing_df columns for dirty/legacy dtypes (+/-inf, tz-aware, non-string object, non-float numeric)
+        for col in existing_df.columns:
+            if col in harmonized_dt_cols:
+                continue
+            s = existing_df[col]
+            if _is_numeric_col(str(col)):
+                if pd.api.types.is_float_dtype(s):
+                    arr = s.to_numpy(dtype=float, copy=False)
+                    if np.isinf(arr).any():
+                        existing_df[col] = s.replace([np.inf, -np.inf], np.nan)
+                    if col == "ShareMultiplier" and existing_df[col].isna().any():
+                        existing_df[col] = existing_df[col].fillna(1.0).astype("float64")
+                else:
+                    default_v = 1.0 if col == "ShareMultiplier" else None
+                    existing_df[col] = _coerce_numeric_series(s, default_val=default_v)
+            elif isinstance(s.dtype, pd.DatetimeTZDtype):
+                existing_df[col] = s.dt.tz_localize(None)
+            elif pd.api.types.is_float_dtype(s):
+                arr = s.to_numpy(dtype=float, copy=False)
+                if np.isinf(arr).any():
+                    existing_df[col] = s.replace([np.inf, -np.inf], np.nan)
+            elif pd.api.types.is_object_dtype(s):
+                inferred = pd.api.types.infer_dtype(s, skipna=True)
+                if inferred not in ("string", "empty"):
+                    existing_df[col] = s.map(_clean_object_value)
+        combined = pd.concat([existing_df, new_clean], ignore_index=True)
+        # If concat promoted a shared non-numeric column to mixed object (e.g. string + float), clean it
+        for col in set(existing_df.columns) & set(new_clean.columns):
+            if pd.api.types.is_object_dtype(combined[col]) and (
+                existing_df[col].dtype != new_clean[col].dtype
+            ):
+                inferred = pd.api.types.infer_dtype(combined[col], skipna=True)
+                if inferred not in ("string", "empty"):
+                    combined[col] = combined[col].map(_clean_object_value)
+        if "ShareMultiplier" in combined.columns and combined["ShareMultiplier"].isna().any():
+            combined["ShareMultiplier"] = combined["ShareMultiplier"].fillna(1.0).astype("float64")
         del existing_df, new_clean
     else:
         combined = sanitize_for_parquet(new_df)

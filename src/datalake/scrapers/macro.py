@@ -85,6 +85,21 @@ def _parse_frankfurter_fx(payload: dict, source_label: str = "ECB_Frankfurter") 
         return pd.DataFrame(columns=FX_OUTPUT_COLS)
 
     base = str(payload.get("base", "EUR")).upper()
+
+    def _cross(ccy: str, rates: dict, inr_rate: float) -> float:
+        if ccy == base:
+            return inr_rate
+        val = rates.get(ccy)
+        if val is None:
+            return float("nan")
+        try:
+            vf = float(val)
+        except (TypeError, ValueError):
+            return float("nan")
+        if not np.isfinite(vf) or vf <= 0.0:
+            return float("nan")
+        return inr_rate / vf
+
     rows: list[dict] = []
     for dt_str, r in rates_map.items():
         if not isinstance(r, dict):
@@ -99,26 +114,12 @@ def _parse_frankfurter_fx(payload: dict, source_label: str = "ECB_Frankfurter") 
         if not np.isfinite(inr_f) or inr_f <= 0.0:
             continue
 
-        def _cross(ccy: str) -> float:
-            if ccy == base:
-                return inr_f
-            val = r.get(ccy)
-            if val is None:
-                return float("nan")
-            try:
-                vf = float(val)
-            except (TypeError, ValueError):
-                return float("nan")
-            if not np.isfinite(vf) or vf <= 0.0:
-                return float("nan")
-            return inr_f / vf
-
         rows.append({
             "Date": dt_str,
-            "USDINR": _cross("USD"),
-            "EURINR": _cross("EUR"),
-            "GBPINR": _cross("GBP"),
-            "JPYINR": _cross("JPY"),
+            "USDINR": _cross("USD", r, inr_f),
+            "EURINR": _cross("EUR", r, inr_f),
+            "GBPINR": _cross("GBP", r, inr_f),
+            "JPYINR": _cross("JPY", r, inr_f),
             "Source": source_label,
         })
 

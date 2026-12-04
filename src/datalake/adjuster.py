@@ -5,7 +5,7 @@ import numpy as np
 import pandas as pd
 
 from datalake.corporate_actions_seed import get_seed_actions
-from datalake.storage import read_table_safe
+from datalake.storage import _strip_tz_to_naive, read_table_safe
 from datalake.symbols import SymbolRenameResolver
 
 
@@ -19,6 +19,13 @@ class OHLCVAdjuster:
         self.lake_dir = Path(lake_dir).resolve()
         self._nse_actions: pd.DataFrame | None = None
         self._bse_actions: pd.DataFrame | None = None
+        self._nse_cleaned: pd.DataFrame | None = None
+        self._nse_sym_idx: dict[str, np.ndarray] = {}
+        self._nse_indexed_src: pd.DataFrame | None = None
+        self._bse_cleaned: pd.DataFrame | None = None
+        self._bse_scrip_idx: dict[str, np.ndarray] = {}
+        self._bse_name_idx: dict[str, np.ndarray] = {}
+        self._bse_indexed_src: pd.DataFrame | None = None
         self._resolver: SymbolRenameResolver | None = None
 
     @property
@@ -26,6 +33,26 @@ class OHLCVAdjuster:
         if self._resolver is None:
             self._resolver = SymbolRenameResolver.from_lake(self.lake_dir)
         return self._resolver
+
+    @staticmethod
+    def _clean_actions_table(act_df: pd.DataFrame) -> pd.DataFrame:
+        """Normalize ExDate, ActionType, DividendPerShareRs, and ShareMultiplier once on load."""
+        if act_df.empty:
+            return pd.DataFrame()
+        sub = act_df
+        if "ActionType" in sub.columns:
+            sub = sub[sub["ActionType"] != "SKIP_NON_EQUITY"].copy()
+        else:
+            sub = sub.copy()
+            sub["ActionType"] = "OTHER"
+        if sub.empty:
+            return sub
+        sub["ExDate"] = _strip_tz_to_naive(sub["ExDate"]).dt.normalize()
+        div_num = pd.to_numeric(sub["DividendPerShareRs"], errors="coerce").to_numpy(dtype=float)
+        sub["DividendPerShareRs"] = np.where(np.isfinite(div_num) & (div_num > 0.0), div_num, 0.0)
+        sm_num = pd.to_numeric(sub["ShareMultiplier"], errors="coerce").to_numpy(dtype=float)
+        sub["ShareMultiplier"] = np.where(np.isfinite(sm_num) & (sm_num > 0.0), sm_num, 1.0)
+        return sub.dropna(subset=["ExDate"]).reset_index(drop=True)
 
     def _load_actions(self, exchange: str) -> pd.DataFrame:
         exch = exchange.upper()
@@ -39,6 +66,39 @@ class OHLCVAdjuster:
                 p = self.lake_dir / "actions" / "bse_corporate_actions.parquet"
                 self._bse_actions = read_table_safe(p) if p.exists() else pd.DataFrame()
             return self._bse_actions
+
+    def _ensure_nse_index(self) -> tuple[pd.DataFrame, dict[str, np.ndarray]]:
+        act_df = self._load_actions("NSE")
+        if self._nse_cleaned is not None and self._nse_indexed_src is act_df:
+            return self._nse_cleaned, self._nse_sym_idx
+        cleaned = self._clean_actions_table(act_df)
+        sym_idx: dict[str, np.ndarray] = {}
+        if not cleaned.empty and "symbol" in cleaned.columns:
+            norm_sym = cleaned["symbol"].astype(str).str.strip().str.upper()
+            sym_idx = {str(k): v for k, v in cleaned.groupby(norm_sym, sort=False).indices.items()}
+        self._nse_cleaned = cleaned
+        self._nse_sym_idx = sym_idx
+        self._nse_indexed_src = act_df
+        return cleaned, sym_idx
+
+    def _ensure_bse_index(self) -> tuple[pd.DataFrame, dict[str, np.ndarray], dict[str, np.ndarray]]:
+        act_df = self._load_actions("BSE")
+        if self._bse_cleaned is not None and self._bse_indexed_src is act_df:
+            return self._bse_cleaned, self._bse_scrip_idx, self._bse_name_idx
+        cleaned = self._clean_actions_table(act_df)
+        scrip_idx: dict[str, np.ndarray] = {}
+        name_idx: dict[str, np.ndarray] = {}
+        if not cleaned.empty and "scrip_code" in cleaned.columns:
+            norm_sc = cleaned["scrip_code"].astype(str).str.replace(r"\.0$", "", regex=True).str.strip()
+            scrip_idx = {str(k): v for k, v in cleaned.groupby(norm_sc, sort=False).indices.items()}
+            if "short_name" in cleaned.columns:
+                norm_nm = cleaned["short_name"].astype(str).str.strip().str.upper()
+                name_idx = {str(k): v for k, v in cleaned.groupby(norm_nm, sort=False).indices.items()}
+        self._bse_cleaned = cleaned
+        self._bse_scrip_idx = scrip_idx
+        self._bse_name_idx = name_idx
+        self._bse_indexed_src = act_df
+        return cleaned, scrip_idx, name_idx
 
     @staticmethod
     def _merge_missing_splits(
@@ -98,48 +158,48 @@ class OHLCVAdjuster:
     ) -> pd.DataFrame:
         cols = ["ExDate", "ActionType", "DividendPerShareRs", "ShareMultiplier"]
         exch = exchange.upper()
-        act_df = self._load_actions(exch)
-
         primary = pd.DataFrame(columns=cols)
-        if not act_df.empty:
-            key = str(symbol_or_scrip).strip().upper()
-            if key.endswith(".0"):
-                key = key[:-2]
 
-            if exch == "NSE" and "symbol" in act_df.columns:
-                aliases = set(self.resolver.all_aliases(key))
-                sub = act_df[act_df["symbol"].astype(str).str.strip().str.upper().isin(aliases)].copy()
-            elif "scrip_code" in act_df.columns:
-                sc_series = act_df["scrip_code"].astype(str).str.replace(r"\.0$", "", regex=True).str.strip()
-                mask = sc_series == key
-                if "short_name" in act_df.columns:
-                    mask = mask | (act_df["short_name"].astype(str).str.strip().str.upper() == key)
-                sub = act_df[mask].copy()
+        key = str(symbol_or_scrip).strip().upper()
+        if key.endswith(".0"):
+            key = key[:-2]
+
+        sub = pd.DataFrame()
+        if exch == "NSE":
+            cleaned, sym_idx = self._ensure_nse_index()
+            if not cleaned.empty and sym_idx:
+                aliases = self.resolver.all_aliases(key)
+                matched = [sym_idx[al] for al in aliases if al in sym_idx]
+                if len(matched) == 1:
+                    sub = cleaned.iloc[matched[0]]
+                elif len(matched) > 1:
+                    sub = cleaned.iloc[np.concatenate(matched)]
+        else:
+            cleaned, scrip_idx, name_idx = self._ensure_bse_index()
+            if not cleaned.empty and (scrip_idx or name_idx):
+                sc_pos = scrip_idx.get(key)
+                nm_pos = name_idx.get(key)
+                if sc_pos is not None and nm_pos is not None:
+                    sub = cleaned.iloc[np.union1d(sc_pos, nm_pos)]
+                elif sc_pos is not None:
+                    sub = cleaned.iloc[sc_pos]
+                elif nm_pos is not None:
+                    sub = cleaned.iloc[nm_pos]
+
+        if not sub.empty:
+            if include_non_adjusting:
+                keep_cols = [c for c in ("ExDate", "ActionType", "DividendPerShareRs", "ShareMultiplier", "subject", "Purpose") if c in sub.columns]
+                primary = (
+                    sub[sub["ActionType"].isin({"DIVIDEND", "SPLIT", "CONSOLIDATION", "BONUS", "DEMERGER", "RIGHTS", "BUYBACK"})][keep_cols]
+                    .sort_values("ExDate")
+                    .reset_index(drop=True)
+                )
             else:
-                sub = pd.DataFrame()
-
-            if not sub.empty:
-                if "ActionType" in sub.columns:
-                    sub = sub[sub["ActionType"] != "SKIP_NON_EQUITY"].copy()
-                else:
-                    sub["ActionType"] = "OTHER"
-
-                sub["ExDate"] = pd.to_datetime(sub["ExDate"], errors="coerce").dt.normalize()
-                div_num = pd.to_numeric(sub["DividendPerShareRs"], errors="coerce").to_numpy(dtype=float)
-                sub["DividendPerShareRs"] = np.where(np.isfinite(div_num) & (div_num > 0.0), div_num, 0.0)
-                sm_num = pd.to_numeric(sub["ShareMultiplier"], errors="coerce").to_numpy(dtype=float)
-                sub["ShareMultiplier"] = np.where(np.isfinite(sm_num) & (sm_num > 0.0), sm_num, 1.0)
-                sub = sub.dropna(subset=["ExDate"])
-                if include_non_adjusting:
-                    keep_cols = [c for c in ("ExDate", "ActionType", "DividendPerShareRs", "ShareMultiplier", "subject", "Purpose") if c in sub.columns]
-                    primary = (
-                        sub[sub["ActionType"].isin({"DIVIDEND", "SPLIT", "CONSOLIDATION", "BONUS", "DEMERGER", "RIGHTS", "BUYBACK"})][keep_cols]
-                        .sort_values("ExDate")
-                        .reset_index(drop=True)
-                    )
-                else:
-                    sub = sub[(sub["DividendPerShareRs"] > 0.0) | (sub["ShareMultiplier"] != 1.0)]
-                    if not sub.empty:
+                sub = sub[(sub["DividendPerShareRs"] > 0.0) | (sub["ShareMultiplier"] != 1.0)]
+                if not sub.empty:
+                    if sub["ExDate"].is_unique:
+                        primary = sub[cols].sort_values("ExDate").reset_index(drop=True)
+                    else:
                         primary = (
                             sub.groupby("ExDate", as_index=False)
                             .agg({"ActionType": "first", "DividendPerShareRs": "sum", "ShareMultiplier": "prod"})
@@ -186,13 +246,7 @@ class OHLCVAdjuster:
             return df.copy()
 
         out = df.copy()
-        try:
-            out["Date"] = pd.to_datetime(out["Date"], errors="coerce")
-        except ValueError:
-            out["Date"] = pd.to_datetime(out["Date"], errors="coerce", utc=True)
-        if getattr(out["Date"].dt, "tz", None) is not None:
-            out["Date"] = out["Date"].dt.tz_localize(None)
-        out["Date"] = out["Date"].dt.normalize()
+        out["Date"] = _strip_tz_to_naive(out["Date"]).dt.normalize()
         out = out.dropna(subset=["Date"]).sort_values("Date").reset_index(drop=True)
         if out.empty:
             return out
