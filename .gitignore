@@ -86,15 +86,20 @@ Thumbs.db
 *.key
 
 # Agent Customizations & Local Rules
+.agent/
 .agents/
 .claude/
 .clinerules/
+.cursor/
 .gemini/
 .github/copilot-instructions.md
+.gortex/
+.opencode/
 .rules
-GEMINI.md
+.windsurf/
 AGENTS.md
 CLAUDE.md
+GEMINI.md
 .mcp.json
 opencode.json
 
