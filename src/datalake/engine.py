@@ -1,16 +1,20 @@
 from __future__ import annotations
 
+import logging
+import threading
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
-import threading
 from types import SimpleNamespace
 from typing import Any
+
 import pandas as pd
 
 from datalake.adjuster import OHLCVAdjuster
 from datalake.storage import HAS_PARQUET, read_table_safe, write_parquet_atomic
+
+logger = logging.getLogger("datalake.engine")
 
 try:
     import duckdb
@@ -140,8 +144,8 @@ class UnifiedLakeEngine:
         if old_duck is not None:
             try:
                 old_duck.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Ignoring DuckDB close error: %s", exc)
 
     def close(self) -> None:
         """Close any open DuckDB in-memory connection held by this engine."""
@@ -151,8 +155,8 @@ class UnifiedLakeEngine:
         if old_duck is not None:
             try:
                 old_duck.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Ignoring DuckDB close error: %s", exc)
 
     def __enter__(self) -> UnifiedLakeEngine:
         return self
@@ -198,6 +202,7 @@ class UnifiedLakeEngine:
         """
         if auto_sync:
             import asyncio
+
             from datalake.sync import pull_from_github_release
 
             try:
@@ -289,8 +294,8 @@ class UnifiedLakeEngine:
                     self._by_bse = new_by_bse
                     self._by_isin = new_by_isin
                     return
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Crosswalk load failed; falling back to legacy masters: %s", exc)
 
         bse_path = self.root / "universe" / "bse_scrip_master.parquet"
         pit_path = self.root / "universe" / "nifty_constituents_pit.parquet"
@@ -493,8 +498,8 @@ class UnifiedLakeEngine:
                         for c, op, v in filters
                     ]
                     return pd.read_parquet(path, filters=alt_filters)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("Parquet filter pushdown fallback failed for %s: %s", path, exc)
         df = read_table_safe(path)
         if filters and not df.empty:
             for col, op, val in filters:
@@ -967,8 +972,8 @@ class UnifiedLakeEngine:
                         df_dt = pd.to_datetime(df["Date"]).dt.normalize()
                         eq_map = dict(zip(eq_df["_dt"], eq_df["Close"]))
                         df["UnderlyingPrice"] = df["UnderlyingPrice"].fillna(df_dt.map(eq_map))
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Underlying price backfill skipped for %s: %s", symbol, exc)
 
         return df.sort_values(["ExpiryDate", "StrikePrice", "OptionType"]).reset_index(drop=True)
 
@@ -1167,8 +1172,8 @@ class UnifiedLakeEngine:
                     "heldPercentFPI": float(row["FPI_Pct"]) if pd.notna(row.get("FPI_Pct")) else None,
                     "heldPercentMutualFunds": float(row["MutualFundsPct"]) if pd.notna(row.get("MutualFundsPct")) else None,
                 })
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Shareholding enrichment skipped for %s: %s", ident.symbol, exc)
         return out
 
     def factor_returns(
@@ -1297,8 +1302,8 @@ class UnifiedLakeEngine:
                 table = func(arg)
                 if not table.empty:
                     res[key] = table
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Optional dossier section %s skipped: %s", key, exc)
         return res
 
     def _compute_live_screener_df(self, symbol: str | None = None) -> pd.DataFrame:
@@ -1316,8 +1321,8 @@ class UnifiedLakeEngine:
             try:
                 cols_df = self.sql("DESCRIBE financials")
                 fin_cols_available = set(cols_df["column_name"].tolist())
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("DESCRIBE financials failed: %s", exc)
 
         def _fin_col(name: str) -> str:
             return name if name in fin_cols_available else f"CAST(NULL AS DOUBLE) AS {name}"
@@ -1381,8 +1386,8 @@ class UnifiedLakeEngine:
             try:
                 cols_df = self.sql("DESCRIBE shareholding")
                 shp_cols_available = set(cols_df["column_name"].tolist())
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("DESCRIBE shareholding failed: %s", exc)
 
         def _shp_col(name: str) -> str:
             return name if name in shp_cols_available else f"CAST(NULL AS DOUBLE) AS {name}"
@@ -1476,8 +1481,8 @@ class UnifiedLakeEngine:
                 finally:
                     try:
                         cur.unregister(table_name)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.debug("DuckDB unregister %s failed: %s", table_name, exc)
         with duckdb.connect(":memory:") as con:
             con.register(table_name, df)
             return con.execute(query).df()
@@ -1506,8 +1511,8 @@ class UnifiedLakeEngine:
                 scr = self._compute_live_screener_df(symbol=esc)
             if not scr.empty:
                 return scr.iloc[0]
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Screener lookup failed for %s: %s", symbol, exc)
         return None
 
     def run_screen(self, strategy: str = "coffee_can") -> pd.DataFrame:
@@ -1544,8 +1549,8 @@ class UnifiedLakeEngine:
             row = self._screener_row_for_symbol(ident.symbol)
             if row is not None:
                 scr_row = row.to_dict()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Screener row extraction failed for %s: %s", ident.symbol, exc)
         current_price = scr_row.get("Close") if scr_row else None
         market_cap_cr = scr_row.get("MarketCap_Cr") if scr_row else None
         total_shares = scr_row.get("TotalShares") if scr_row else None
@@ -1592,8 +1597,8 @@ class UnifiedLakeEngine:
             row = self._screener_row_for_symbol(ident.symbol)
             if row is not None:
                 scr_row = row.to_dict()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Screener row extraction failed for %s: %s", ident.symbol, exc)
         if (not scr_row or scr_row.get("Close") is None):
             hist = self.history(ident.symbol, period="1y")
             if not hist.empty and "Close" in hist.columns:
@@ -2245,8 +2250,8 @@ class UnifiedLakeEngine:
                     if not cc_df.index.equals(sorted_cc.index) or not self._has_page_index(cc_path):
                         write_parquet_atomic(sorted_cc.reset_index(drop=True), cc_path)
                         reclustered += 1
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Reclustering %s skipped: %s", cc_path, exc)
         act_dir = self.root / "actions"
         if act_dir.exists():
             for pq in sorted(act_dir.glob("*.parquet")):
@@ -2332,8 +2337,8 @@ class UnifiedLakeEngine:
                             f"CREATE OR REPLACE VIEW {view_name} AS SELECT {proj} FROM read_parquet('{full_glob}', union_by_name=true);"
                         )
                         continue
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.debug("Typed DuckDB view build failed for %s; falling back: %s", view_name, exc)
                 self._duck.execute(
                     f"CREATE OR REPLACE VIEW {view_name} AS SELECT * FROM read_parquet('{full_glob}', union_by_name=true);"
                 )
@@ -2572,6 +2577,6 @@ class LakeTicker:
                     "high_52w": row.get("High_52W"),
                     "low_52w": row.get("Low_52W"),
                 })
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Fast-info screener lookup failed for %s: %s", self.identity.symbol, exc)
         return SimpleNamespace(**res)

@@ -4,11 +4,17 @@ import asyncio
 import logging
 import math
 from datetime import date
-from lxml import etree
+
 import pandas as pd
+from lxml import etree
 
 from datalake.config import LakeConfig
-from datalake.http_client import ARCHIVE_HEADERS, BSE_API_HEADERS, NSE_API_HEADERS, ResilientHTTPClient
+from datalake.http_client import (
+    ARCHIVE_HEADERS,
+    BSE_API_HEADERS,
+    NSE_API_HEADERS,
+    ResilientHTTPClient,
+)
 from datalake.state import StateStore
 from datalake.storage import read_table_safe, upsert_parquet_partition
 

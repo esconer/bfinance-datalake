@@ -12,7 +12,7 @@ from datetime import date, timedelta
 import numpy as np
 import pandas as pd
 
-from datalake.config import LakeConfig, today_ist
+from datalake.config import LakeConfig, is_unofficial_fallback_enabled, today_ist
 from datalake.http_client import ARCHIVE_HEADERS, ResilientHTTPClient
 from datalake.state import StateStore
 from datalake.storage import upsert_parquet_partition
@@ -67,11 +67,17 @@ class FundsAndFlowsScraper:
             except Exception as exc:
                 logger.debug("[AMFI Mirror %s] %s", url, exc)
 
-        # Weekend maintenance failover: fetch full multi-decade NAV history from api.mfapi.in
+        # Weekend maintenance failover: optional api.mfapi.in fallback (strictly opt-in)
         if df.empty:
-            logger.info("[AMFI Daily] AMFI text portal unavailable; syncing flagship schemes via api.mfapi.in...")
-            df = await self.sync_schemes_via_mfapi(CORE_MFAPI_SCHEMES)
-            used_url = "https://api.mfapi.in/mf"
+            if is_unofficial_fallback_enabled():
+                logger.info("[AMFI Daily] AMFI text portal unavailable; syncing flagship schemes via api.mfapi.in...")
+                df = await self.sync_schemes_via_mfapi(CORE_MFAPI_SCHEMES, auto_fallback=True)
+                used_url = "https://api.mfapi.in/mf"
+            else:
+                logger.warning(
+                    "[AMFI Daily] Official AMFI text portal unavailable and unofficial fallback "
+                    "(api.mfapi.in) is disabled; set BFINANCE_ALLOW_UNOFFICIAL_FALLBACK=1 to opt in."
+                )
 
         if df.empty:
             return
@@ -89,8 +95,16 @@ class FundsAndFlowsScraper:
         self,
         scheme_codes: tuple[int, ...] = CORE_MFAPI_SCHEMES,
         year_filter: int | None = None,
+        *,
+        auto_fallback: bool = False,
     ) -> pd.DataFrame:
         """Fetch historical NAVs from api.mfapi.in (optionally restricted to `year_filter`)."""
+        if auto_fallback and not is_unofficial_fallback_enabled():
+            logger.warning(
+                "[AMFI MFapi] Skipping automatic unofficial fallback (api.mfapi.in); "
+                "set BFINANCE_ALLOW_UNOFFICIAL_FALLBACK=1 to enable."
+            )
+            return pd.DataFrame()
         frames: list[pd.DataFrame] = []
         for code in scheme_codes:
             url = f"https://api.mfapi.in/mf/{code}"
@@ -299,7 +313,7 @@ class FundsAndFlowsScraper:
         if not raw_html:
             return []
 
-        chunks = re.findall(r'self\.__next_f\.push\(\[1,"(.*?)"\]\)', raw_html, re.S)
+        chunks = re.findall(r'self\.__next_f\.push\(\[1,"(.*?)"\]\)', raw_html, re.DOTALL)
         decoded_parts: list[str] = []
         for ch in chunks:
             try:
@@ -337,7 +351,7 @@ class FundsAndFlowsScraper:
                 if not isinstance(page, dict):
                     continue
                 excel_url = str(page.get("excel_url") or "").strip()
-                if not excel_url or not re.search(r"\.xlsx?(?:\?.*)?$", excel_url, re.I):
+                if not excel_url or not re.search(r"\.xlsx?(?:\?.*)?$", excel_url, re.IGNORECASE):
                     continue
                 try:
                     yr = int(str(page.get("year") or "").strip())

@@ -8,7 +8,12 @@ import numpy as np
 import pandas as pd
 
 from datalake.config import LakeConfig, today_ist
-from datalake.http_client import ARCHIVE_HEADERS, BSE_API_HEADERS, NSE_API_HEADERS, ResilientHTTPClient
+from datalake.http_client import (
+    ARCHIVE_HEADERS,
+    BSE_API_HEADERS,
+    NSE_API_HEADERS,
+    ResilientHTTPClient,
+)
 from datalake.state import StateStore
 from datalake.storage import upsert_parquet_partition, write_parquet_atomic
 
@@ -32,27 +37,27 @@ NIFTY_CONSTITUENT_URLS = {
     "NIFTY REALTY": "https://nsearchives.nseindia.com/content/indices/ind_niftyrealtylist.csv",
 }
 
-_RS_DASH_GAP_RE = re.compile(r"((?:rs|re|inr|₹)\.?)[\s]*-[\s]*(?=\d)", re.I)
+_RS_DASH_GAP_RE = re.compile(r"((?:rs|re|inr|₹)\.?)[\s]*-[\s]*(?=\d)", re.IGNORECASE)
 _NON_EQUITY_ISSUE_RE = re.compile(
-    r"\b(?:debenture|ncd|ccd|ccps|preference|ncrps|dvr|warrant|bond)\b", re.I
+    r"\b(?:debenture|ncd|ccd|ccps|preference|ncrps|dvr|warrant|bond)\b", re.IGNORECASE
 )
 _FV_EXTRACT_RE = re.compile(
     r"\b(?:face\s*value|fv|f\.v\.)\b\s*(?:of\s+)?(?:rs\.?|re\.?|₹|inr)?\s*[-:]?\s*(\d+(?:\.\d+)?)",
-    re.I,
+    re.IGNORECASE,
 )
 _FV_NOISE_RE = re.compile(
     r"\(?[,\s]*(?:\b(?:on|of)\s+)?\b(?:face\s*value|fv|f\.v\.)\b\s*(?:of\s+)?(?:rs\.?|re\.?|₹|inr)?\s*[-:]?\s*\d+(?:\.\d+)?(?:\s*/-)?(?:\s*(?:each|per\s+(?:share|unit|security)))?\s*\)?",
-    re.I,
+    re.IGNORECASE,
 )
 _PCT_DIV_RE = re.compile(
     r"\b(?:dividend|div)\b[^₹\d]*?(?:@\s*)?(\d+(?:\.\d+)?)\s*%",
-    re.I,
+    re.IGNORECASE,
 )
 _DIV_RE = re.compile(
     r"\b(?:dividend|div|interest|income\s+distribution|dist)\b.*?(?:rs\.?|re\.?|₹|inr)\s*[-:]?\s*(\d+(?:\.\d+)?)",
-    re.I,
+    re.IGNORECASE,
 )
-_BONUS_RE = re.compile(r"\bbonus\b.*?(\d+)\s*:\s*(\d+)", re.I)
+_BONUS_RE = re.compile(r"\bbonus\b.*?(\d+)\s*:\s*(\d+)", re.IGNORECASE)
 # Reverse splits are also notified as "Face Value Consolidation From Rs 1/- To Rs 10/-".
 # Anchor that trigger to explicit face-value context: generic "Consolidated Results" /
 # "consolidated financials" are reporting boilerplate, not share actions.
@@ -62,9 +67,9 @@ _FV_CONSOLIDATION_TRIGGER = (
 )
 _SPLIT_RE = re.compile(
     r"(?:split|sub[-\s]*division|" + _FV_CONSOLIDATION_TRIGGER + r").*?(?:from\s+)?(?:rs\.?|re\.?|₹|inr)?\s*(\d+(?:\.\d+)?)\s*(?:/-)?(?:\s*(?:per\s+(?:share|unit|security)|each))?\s*(?:to|into)\s*(?:rs\.?|re\.?|₹|inr)?\s*(\d+(?:\.\d+)?)",
-    re.I,
+    re.IGNORECASE,
 )
-_RIGHTS_RE = re.compile(r"\brights?\b.*?(\d+)\s*:\s*(\d+)", re.I)
+_RIGHTS_RE = re.compile(r"\brights?\b.*?(\d+)\s*:\s*(\d+)", re.IGNORECASE)
 
 
 def parse_action_purpose(text: str, face_value: float | None = None) -> dict:
@@ -79,21 +84,21 @@ def parse_action_purpose(text: str, face_value: float | None = None) -> dict:
         "SplitToFV": None,
         "ShareMultiplier": 1.0,
     }
-    if _NON_EQUITY_ISSUE_RE.search(s) and re.search(r"\b(?:bonus|rights?)\b", s, re.I):
+    if _NON_EQUITY_ISSUE_RE.search(s) and re.search(r"\b(?:bonus|rights?)\b", s, re.IGNORECASE):
         out["ActionType"] = "SKIP_NON_EQUITY"
         return out
 
     fv_match = _FV_EXTRACT_RE.search(s)
     detected_fv = float(fv_match.group(1)) if fv_match else face_value
 
-    has_div_context = bool(re.search(r"\b(?:dividend|div)\b", s, re.I)) and ("per unit" not in s.lower())
-    _bare_rs_re = re.compile(r"\b(?:rs\.?|re\.?|₹|inr)\s*[-:]?\s*(\d+(?:\.\d+)?)", re.I)
-    clauses = re.split(r"[/;]|(?:\band\b)", s, flags=re.I)
+    has_div_context = bool(re.search(r"\b(?:dividend|div)\b", s, re.IGNORECASE)) and ("per unit" not in s.lower())
+    _bare_rs_re = re.compile(r"\b(?:rs\.?|re\.?|₹|inr)\s*[-:]?\s*(\d+(?:\.\d+)?)", re.IGNORECASE)
+    clauses = re.split(r"[/;]|(?:\band\b)", s, flags=re.IGNORECASE)
     for clause in clauses:
         if re.search(
             r"buy\s*back|\brights?\b|split|sub[-\s]*division|" + _FV_CONSOLIDATION_TRIGGER,
             clause,
-            re.I,
+            re.IGNORECASE,
         ):
             continue
         clean_clause = _FV_NOISE_RE.sub(" ", clause)
@@ -103,7 +108,7 @@ def parse_action_purpose(text: str, face_value: float | None = None) -> dict:
             out["DividendPerShareRs"] = (out["DividendPerShareRs"] or 0.0) + val
             out["ActionType"] = "DIVIDEND"
             found_rs_div = True
-        if not found_rs_div and has_div_context and re.search(r"\b(?:special|final|interim)\b", clause, re.I):
+        if not found_rs_div and has_div_context and re.search(r"\b(?:special|final|interim)\b", clause, re.IGNORECASE):
             for m_sp in _bare_rs_re.finditer(clean_clause):
                 out["DividendPerShareRs"] = round((out["DividendPerShareRs"] or 0.0) + float(m_sp.group(1)), 4)
                 out["ActionType"] = "DIVIDEND"
@@ -135,9 +140,9 @@ def parse_action_purpose(text: str, face_value: float | None = None) -> dict:
     if out["ActionType"] == "OTHER":
         if _RIGHTS_RE.search(s):
             out["ActionType"] = "RIGHTS"
-        elif re.search(r"demerger|spin[-\s]*off|scheme", s, re.I):
+        elif re.search(r"demerger|spin[-\s]*off|scheme", s, re.IGNORECASE):
             out["ActionType"] = "DEMERGER"
-        elif re.search(r"buy\s*back", s, re.I):
+        elif re.search(r"buy\s*back", s, re.IGNORECASE):
             out["ActionType"] = "BUYBACK"
 
     return out

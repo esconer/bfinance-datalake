@@ -11,7 +11,12 @@ import numpy as np
 import pandas as pd
 
 from datalake.config import LakeConfig, today_ist
-from datalake.http_client import ARCHIVE_HEADERS, NIFTY_INDICES_HEADERS, NSE_API_HEADERS, ResilientHTTPClient
+from datalake.http_client import (
+    ARCHIVE_HEADERS,
+    NIFTY_INDICES_HEADERS,
+    NSE_API_HEADERS,
+    ResilientHTTPClient,
+)
 from datalake.state import StateStore
 from datalake.storage import read_table_safe, upsert_parquet_partition
 

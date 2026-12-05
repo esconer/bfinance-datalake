@@ -6,10 +6,11 @@ import logging
 import re
 import zipfile
 from datetime import date, datetime, timedelta
+
 import numpy as np
 import pandas as pd
 
-from datalake.config import LakeConfig, today_ist
+from datalake.config import LakeConfig, is_unofficial_fallback_enabled, today_ist
 from datalake.http_client import ARCHIVE_HEADERS, NSE_API_HEADERS, ResilientHTTPClient
 from datalake.state import StateStore
 from datalake.storage import read_table_safe, upsert_parquet_partition
@@ -32,7 +33,7 @@ _DEBT_SYMBOL_RE = re.compile(
 _DEBT_NAME_RE = re.compile(
     r"(?:^\d+(?:\.\d+)?\s*%|\b(?:NCD|DEBENTURES?|G-?SEC|TREASURY\s+BILL|T-?BILL|GOI\s+LOAN|"
     r"SOVEREIGN\s+GOLD\s+BOND|ZERO\s+COUPON\s+BOND|TAX\s+FREE\s+BOND|STATE\s+DEV(?:ELOPMENT)?\s+LOAN)\b)",
-    re.I,
+    re.IGNORECASE,
 )
 
 
@@ -296,13 +297,24 @@ class EquityEODScraper:
         return repair_ohlc(leg_df), raw_leg, url_leg
 
     async def seed_pre2016_via_upstox_cdn(
-        self, start_year: int = 2008, end_year: int = 2015, max_symbols: int | None = None
+        self,
+        start_year: int = 2008,
+        end_year: int = 2015,
+        max_symbols: int | None = None,
+        *,
+        auto_fallback: bool = False,
     ) -> None:
         """
         100% Cloud/GitHub-Actions-compatible backfill for 2008–2015 NSE Equities.
         Chunks requests into 10-year windows (to respect Upstox V3's max range limit)
         and filters to EQ-series stocks that were actually listed on or before the window.
         """
+        if auto_fallback and not is_unofficial_fallback_enabled():
+            logger.warning(
+                "[Upstox Cloud Seed] Skipping automatic unofficial fallback (api.upstox.com); "
+                "set BFINANCE_ALLOW_UNOFFICIAL_FALLBACK=1 to enable."
+            )
+            return
         master_path = self.cfg.root_dir / "universe" / "nse_equity_master.parquet"
         etf_path = self.cfg.root_dir / "universe" / "nse_etf_master.parquet"
         if not master_path.exists() and not etf_path.exists():

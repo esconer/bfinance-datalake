@@ -4,6 +4,8 @@ import asyncio
 import io
 import json
 import logging
+import re
+from datetime import date
 
 import numpy as np
 import pandas as pd
@@ -26,6 +28,12 @@ MACRO_HEADERS = {
 }
 
 FRED_CSV_BASE = "https://fred.stlouisfed.org/graph/fredgraph.csv?id="
+FRED_STALENESS_DAYS = 180
+RBI_CURRENT_RATES_URL = "https://www.rbi.org.in/home.aspx"
+_RBI_REPO_HTML_RE = re.compile(
+    r"Policy\s+Repo\s+Rate[^0-9]{0,80}(\d{1,2}(?:\.\d{1,4})?)\s*%",
+    re.IGNORECASE | re.DOTALL,
+)
 
 FRED_MACRO_SERIES: tuple[tuple[str, str, bool], ...] = (
     # (fred_series_id, output_column, require_positive)
@@ -141,6 +149,120 @@ def _parse_frankfurter_fx(payload: dict, source_label: str = "ECB_Frankfurter") 
         .sort_values("Date")
         .reset_index(drop=True)
     )
+
+
+def check_fred_series_staleness(
+    df: pd.DataFrame,
+    series_id: str = "INTDSRINM193N",
+    max_age_days: int = FRED_STALENESS_DAYS,
+    as_of: date | None = None,
+) -> bool:
+    """Return True and emit a warning when the latest observation in `df` is older than `max_age_days`."""
+    if df is None or df.empty or "Date" not in df.columns:
+        logger.warning(
+            "[Macro FRED %s] Series has no observations (exceeds %d-day freshness threshold).",
+            series_id,
+            max_age_days,
+        )
+        return True
+    latest_ts = pd.to_datetime(df["Date"], errors="coerce").dropna().max()
+    if pd.isna(latest_ts):
+        logger.warning("[Macro FRED %s] Series has no valid observation dates.", series_id)
+        return True
+    ref_date = as_of or today_ist()
+    age_days = (ref_date - latest_ts.date()).days
+    if age_days > max_age_days:
+        logger.warning(
+            "[Macro FRED %s] Latest observation %s is %d days old (>%d days); "
+            "FRED discount/repo feed may be stale — verifying official RBI policy repo rate.",
+            series_id,
+            latest_ts.date().isoformat(),
+            age_days,
+            max_age_days,
+        )
+        return True
+    return False
+
+
+def parse_rbi_policy_rate(
+    payload: str | bytes | dict | list | None,
+    as_of: date | None = None,
+) -> tuple[date, float] | None:
+    """
+    Parse the official RBI Policy Repo Rate from an RBI HTML page or JSON payload.
+    Returns `(observation_date, rate_pct)` when valid (0 < rate < 50), or `None` gracefully.
+    """
+    if payload is None:
+        return None
+    ref_date = as_of or today_ist()
+
+    def _valid_rate(val: object) -> float | None:
+        try:
+            f = float(str(val).replace("%", "").strip())
+        except (TypeError, ValueError):
+            return None
+        return f if (np.isfinite(f) and 0.0 < f < 50.0) else None
+
+    def _parse_obs_date(val: object) -> date:
+        if isinstance(val, date):
+            return val
+        if val:
+            ts = pd.to_datetime(str(val), errors="coerce")
+            if pd.notna(ts):
+                return ts.date()
+        return ref_date
+
+    data_obj: object = payload
+    if isinstance(payload, (bytes, bytearray)):
+        payload = payload.decode("utf-8", errors="replace")
+        data_obj = payload
+
+    if isinstance(payload, str):
+        stripped = payload.strip()
+        if not stripped:
+            return None
+        if stripped.startswith(("{", "[")):
+            try:
+                data_obj = json.loads(stripped)
+            except Exception as exc:
+                logger.debug("[Macro RBI] JSON decode fallback to HTML regex: %s", exc)
+                data_obj = stripped
+        else:
+            m = _RBI_REPO_HTML_RE.search(stripped)
+            if not m:
+                return None
+            rate = _valid_rate(m.group(1))
+            return (ref_date, rate) if rate is not None else None
+
+    if isinstance(data_obj, dict):
+        for key in ("PolicyRepoRate", "policy_repo_rate", "Policy Repo Rate", "repo_rate", "RepoRate"):
+            if key in data_obj:
+                rate = _valid_rate(data_obj[key])
+                if rate is not None:
+                    obs_dt = _parse_obs_date(
+                        data_obj.get("Date") or data_obj.get("date") or data_obj.get("as_of")
+                    )
+                    return (obs_dt, rate)
+        for nested_key in ("rates", "data", "items"):
+            nested = data_obj.get(nested_key)
+            if isinstance(nested, (dict, list)):
+                res = parse_rbi_policy_rate(nested, as_of=ref_date)
+                if res is not None:
+                    return res
+    elif isinstance(data_obj, list):
+        for item in data_obj:
+            if not isinstance(item, dict):
+                continue
+            label = str(item.get("name") or item.get("indicator") or item.get("label") or "").lower()
+            if "repo" in label and "reverse" not in label:
+                rate = _valid_rate(item.get("value") or item.get("rate"))
+                if rate is not None:
+                    obs_dt = _parse_obs_date(item.get("date") or item.get("Date") or item.get("as_of"))
+                    return (obs_dt, rate)
+            res = parse_rbi_policy_rate(item, as_of=ref_date)
+            if res is not None:
+                return res
+    return None
 
 
 class MacroScraper:
@@ -268,9 +390,27 @@ class MacroScraper:
                 logger.warning("[Macro FRED %s] Failed: %s", series_id, exc)
                 return pd.DataFrame(columns=["Date", col_name])
 
-        frames = await asyncio.gather(
-            *[_fetch_series(sid, col, req_pos) for sid, col, req_pos in FRED_MACRO_SERIES]
+        frames = list(
+            await asyncio.gather(
+                *[_fetch_series(sid, col, req_pos) for sid, col, req_pos in FRED_MACRO_SERIES]
+            )
         )
+
+        for idx, (sid, col, _req_pos) in enumerate(FRED_MACRO_SERIES):
+            if sid == "INTDSRINM193N" and check_fred_series_staleness(frames[idx], series_id=sid):
+                rbi_obs = await self.fetch_rbi_policy_rate()
+                if rbi_obs is not None:
+                    rbi_dt, rbi_rate = rbi_obs
+                    rbi_ts = pd.Timestamp(rbi_dt)
+                    existing = frames[idx]
+                    if existing.empty or rbi_ts > pd.to_datetime(existing["Date"], errors="coerce").max():
+                        rbi_row = pd.DataFrame({"Date": [rbi_ts], col: [rbi_rate]})
+                        frames[idx] = (
+                            pd.concat([existing, rbi_row], ignore_index=True)
+                            .drop_duplicates(subset=["Date"], keep="last")
+                            .sort_values("Date")
+                            .reset_index(drop=True)
+                        )
 
         merged: pd.DataFrame | None = None
         for f in frames:
@@ -319,6 +459,18 @@ class MacroScraper:
             max_dt,
         )
         return merged
+
+    async def fetch_rbi_policy_rate(self, url: str = RBI_CURRENT_RATES_URL) -> tuple[date, float] | None:
+        """Fetch and parse the latest official RBI Policy Repo Rate; falls back gracefully to None."""
+        try:
+            resp = await self._fetch_public(url, timeout=20.0)
+            if resp.status_code != 200:
+                logger.debug("[Macro RBI] HTTP %s from %s", resp.status_code, url)
+                return None
+            return parse_rbi_policy_rate(resp.text)
+        except Exception as exc:
+            logger.debug("[Macro RBI] Fetch failed for %s: %s", url, exc)
+            return None
 
     async def sync_all(self, start_year: int = 2000) -> dict[str, int]:
         """Convenience wrapper to sync both FX rates and India macro rates."""

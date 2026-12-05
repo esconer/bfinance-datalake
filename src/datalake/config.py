@@ -19,6 +19,16 @@ def now_ist() -> datetime:
     return datetime.now(IST)
 
 
+def is_unofficial_fallback_enabled() -> bool:
+    """Return True only when optional non-official fallbacks are explicitly opted in via env."""
+    return os.environ.get("BFINANCE_ALLOW_UNOFFICIAL_FALLBACK", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
 @dataclass(frozen=True)
 class LakeConfig:
     root_dir: Path = field(

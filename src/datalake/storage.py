@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import gc
 import io
+import logging
 import math
 import os
 import re
@@ -24,6 +25,11 @@ def _detect_parquet_engine() -> str | None:
         except ImportError:
             return None
 
+
+logger = logging.getLogger("datalake.storage")
+
+SCHEMA_VERSION = "1.0.0"
+_SCHEMA_VERSION_KEY = b"bfinance_schema_version"
 
 _PARQUET_ENGINE = _detect_parquet_engine()
 HAS_PARQUET = _PARQUET_ENGINE is not None
@@ -216,6 +222,25 @@ def sanitize_for_parquet(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+def read_schema_version(path: Path | str) -> str | None:
+    """Read embedded `bfinance_schema_version` from a Parquet file's Arrow schema metadata."""
+    p = Path(path)
+    if not p.exists() or _PARQUET_ENGINE != "pyarrow":
+        return None
+    try:
+        import pyarrow.parquet as pq
+
+        schema = pq.read_schema(p)
+        meta = schema.metadata or {}
+        raw = meta.get(_SCHEMA_VERSION_KEY)
+        if raw is None:
+            return None
+        return raw.decode("utf-8", errors="replace")
+    except Exception as exc:
+        logger.debug("Failed to read Parquet schema version from %s: %s", p, exc)
+        return None
+
+
 def read_table_safe(path: Path) -> pd.DataFrame:
     """
     Read a Parquet partition via an in-memory BytesIO buffer so PyArrow never holds
@@ -245,11 +270,18 @@ def write_parquet_atomic(
     tmp_path = target_path.with_name(f"{target_path.stem}.{uuid.uuid4().hex[:8]}.tmp")
     try:
         if _PARQUET_ENGINE == "pyarrow":
+            import pyarrow as pa
+
+            schema = pa.Schema.from_pandas(clean_df, preserve_index=False)
+            meta = dict(schema.metadata or {})
+            meta[_SCHEMA_VERSION_KEY] = SCHEMA_VERSION.encode("utf-8")
+            schema = schema.with_metadata(meta)
             clean_df.to_parquet(
                 tmp_path,
                 engine="pyarrow",
                 compression="zstd",
                 index=False,
+                schema=schema,
                 row_group_size=row_group_size,
                 write_page_index=True,
                 data_page_size=64 * 1024,
@@ -280,8 +312,8 @@ def write_parquet_atomic(
         if tmp_path.exists():
             try:
                 tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+            except OSError as exc:
+                logger.debug("Failed to remove temporary Parquet file %s: %s", tmp_path, exc)
 
 
 def upsert_parquet_partition(
