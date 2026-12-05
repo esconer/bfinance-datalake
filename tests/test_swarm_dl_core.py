@@ -316,6 +316,46 @@ def test_remote_financials_period_type_none_and_engine_parity(tmp_path: Path) ->
         client.close()
 
 
+def test_remote_financials_as_of_null_filing_date_falls_back_to_period_end_plus_45d(tmp_path: Path) -> None:
+    """When FilingDate is null/None, RemoteLakeClient.financials(as_of=...) matches engine.fundamentals() (PeriodEnd + 45d)."""
+    (tmp_path / "fundamentals").mkdir(parents=True)
+    fin_df = pd.DataFrame([
+        {
+            "Symbol": "TCS",
+            "PeriodType": "Quarterly",
+            "PeriodEnd": "2025-03-31",
+            "FilingDate": None,
+            "NatureOfReport": "Consolidated",
+            "Sales_Cr": 64000.0,
+        },
+        {
+            "Symbol": "TCS",
+            "PeriodType": "Quarterly",
+            "PeriodEnd": "2025-06-30",
+            "FilingDate": "2025-07-14",
+            "NatureOfReport": "Consolidated",
+            "Sales_Cr": 66000.0,
+        },
+    ])
+    write_parquet_atomic(fin_df, tmp_path / "fundamentals" / "xbrl_financials.parquet")
+
+    with UnifiedLakeEngine(tmp_path) as eng:
+        # PeriodEnd 2025-03-31 + 45 days = 2025-05-15
+        eng_before = eng.fundamentals("TCS", period_type="Quarterly", as_of="2025-05-10")
+        eng_after = eng.fundamentals("TCS", period_type="Quarterly", as_of="2025-05-15")
+
+    client = RemoteLakeClient("owner/repo", load_httpfs=False, use_pack=True)
+    try:
+        with patch.object(client, "dossier", return_value={"financials": fin_df.copy()}):
+            rem_before = client.financials("TCS", period_type="Quarterly", as_of="2025-05-10")
+            rem_after = client.financials("TCS", period_type="Quarterly", as_of="2025-05-15")
+            assert len(rem_before) == len(eng_before) == 0
+            assert len(rem_after) == len(eng_after) == 1
+            assert float(rem_after.iloc[0]["Sales_Cr"]) == pytest.approx(64000.0)
+    finally:
+        client.close()
+
+
 # =============================================================================
 # 5. Date ASC sort parity & mixed date parsing in engine.py
 # =============================================================================

@@ -1333,17 +1333,23 @@ class RemoteLakeClient:
             if df.empty:
                 return df.reset_index(drop=True)
         if as_of is not None:
-            as_of_ts = pd.Timestamp(as_of)
-            if "FilingDate" in df.columns:
-                f_iso = pd.to_datetime(df["FilingDate"], format="ISO8601", errors="coerce")
-                f_mix = pd.to_datetime(df["FilingDate"], format="mixed", dayfirst=True, errors="coerce")
-                f_dt = f_iso.fillna(f_mix)
-                df = df[f_dt.notna() & (f_dt <= as_of_ts)].copy()
-            elif "PeriodEnd" in df.columns:
-                pe_iso = pd.to_datetime(df["PeriodEnd"], format="ISO8601", errors="coerce")
-                pe_mix = pd.to_datetime(df["PeriodEnd"], format="mixed", dayfirst=True, errors="coerce")
-                pe_dt = pe_iso.fillna(pe_mix)
-                df = df[pe_dt.notna() & (pe_dt <= as_of_ts)].copy()
+            as_of_ts = pd.Timestamp(as_of).normalize()
+            f_dt = (
+                pd.to_datetime(df["FilingDate"], format="ISO8601", errors="coerce").fillna(
+                    pd.to_datetime(df["FilingDate"], format="mixed", dayfirst=True, errors="coerce")
+                )
+                if "FilingDate" in df.columns
+                else pd.Series(pd.NaT, index=df.index)
+            )
+            pe_dt = (
+                pd.to_datetime(df["PeriodEnd"], format="ISO8601", errors="coerce").fillna(
+                    pd.to_datetime(df["PeriodEnd"], format="mixed", dayfirst=True, errors="coerce")
+                )
+                if "PeriodEnd" in df.columns
+                else pd.Series(pd.NaT, index=df.index)
+            )
+            eff_filing_dt = f_dt.where(f_dt.notna(), pe_dt + pd.Timedelta(days=45))
+            df = df[eff_filing_dt.notna() & (eff_filing_dt <= as_of_ts)].copy()
             if df.empty:
                 return df.reset_index(drop=True)
         return self._dedup_and_sort_financials(df, consolidated=consolidated)
