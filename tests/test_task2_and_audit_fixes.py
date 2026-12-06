@@ -74,14 +74,14 @@ class _ParticipantHttp:
 
 
 _PARTICIPANT_CSV = (
-    "NSE Participant Volume Data (fao_participant_vol)\n"
-    "Client Type,Long Clients %,Long Clients (Contracts),Short Clients %,Short Clients (Contracts)\n"
-    "Client,10,100,20,200\n"
-    "FII,30,300,40,400\n"
-    "DII,5,50,6,60\n"
-    "Pro,7,70,8,80\n"
-    "Other,1,1,1,1\n"
-).encode()
+    b"NSE Participant Volume Data (fao_participant_vol)\n"
+    b"Client Type,Long Clients %,Long Clients (Contracts),Short Clients %,Short Clients (Contracts)\n"
+    b"Client,10,100,20,200\n"
+    b"FII,30,300,40,400\n"
+    b"DII,5,50,6,60\n"
+    b"Pro,7,70,8,80\n"
+    b"Other,1,1,1,1\n"
+)
 
 _INDEX_DATES = ["2026-01-01", "2026-01-02", "2026-01-03", "2026-01-04", "2026-01-05"]
 _WEEKEND_DATES = {"2026-01-03", "2026-01-04"}
@@ -285,7 +285,7 @@ class TestTask2AndAuditFixes(unittest.TestCase):
 
         weekends = eng.trading_days(start=start, end=end, include_weekends=True)
         self.assertEqual(_dates(weekends), set(_INDEX_DATES))
-        self.assertTrue(_WEEKEND_DATES <= _dates(weekends))
+        self.assertTrue(_dates(weekends) >= _WEEKEND_DATES)
 
         cases = {
             "fundamentals/xbrl_financials.parquet": ("PeriodEnd", "2026-03-31"),

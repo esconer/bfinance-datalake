@@ -173,12 +173,12 @@ def test_normalize_udiff_filters_debt_using_fininstrmnm():
 def test_fetch_nse_sec_bhavdata_full_filters_debt():
     day = date(2026, 1, 5)
     csv = (
-        "SYMBOL,SERIES,DATE1,OPEN_PRICE,HIGH_PRICE,LOW_PRICE,CLOSE_PRICE,LAST_PRICE,"
-        "PREV_CLOSE,TTL_TRD_QNTY,TURNOVER_LACS,NO_OF_TRADES,DELIV_QTY,DELIV_PER\n"
-        "RELIANCE,EQ,05-Jan-2026,100,101,99,100,100,99,1000,100.0,50,500,50.0\n"
-        "BONDADA,EQ,05-Jan-2026,10,11,9,10,10,9,2000,20.0,60,1000,50.0\n"
-        "726GS2033,GS,05-Jan-2026,1000,1001,999,1000,1000,999,10,1.0,2,5,50.0\n"
-    ).encode()
+        b"SYMBOL,SERIES,DATE1,OPEN_PRICE,HIGH_PRICE,LOW_PRICE,CLOSE_PRICE,LAST_PRICE,"
+        b"PREV_CLOSE,TTL_TRD_QNTY,TURNOVER_LACS,NO_OF_TRADES,DELIV_QTY,DELIV_PER\n"
+        b"RELIANCE,EQ,05-Jan-2026,100,101,99,100,100,99,1000,100.0,50,500,50.0\n"
+        b"BONDADA,EQ,05-Jan-2026,10,11,9,10,10,9,2000,20.0,60,1000,50.0\n"
+        b"726GS2033,GS,05-Jan-2026,1000,1001,999,1000,1000,999,10,1.0,2,5,50.0\n"
+    )
 
     class _Http:
         async def get(self, url, **kwargs):
@@ -193,14 +193,14 @@ def test_fetch_nse_sec_bhavdata_full_filters_debt():
 # --------------------------------------------------------------------------- W2B
 
 _PARTICIPANT_CSV = (
-    "NSE Participant Volume Data (fao_participant_vol)\n"
-    "Client Type,Long Clients %,Long Clients (Contracts),Short Clients %,Short Clients (Contracts)\n"
-    "Client,10,100,20,200\n"
-    "FII,30,300,40,400\n"
-    "DII,5,50,6,60\n"
-    "Pro,7,70,8,80\n"
-    "Other,1,1,1,1\n"
-).encode()
+    b"NSE Participant Volume Data (fao_participant_vol)\n"
+    b"Client Type,Long Clients %,Long Clients (Contracts),Short Clients %,Short Clients (Contracts)\n"
+    b"Client,10,100,20,200\n"
+    b"FII,30,300,40,400\n"
+    b"DII,5,50,6,60\n"
+    b"Pro,7,70,8,80\n"
+    b"Other,1,1,1,1\n"
+)
 
 
 class _ParticipantHttp:

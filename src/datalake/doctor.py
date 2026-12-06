@@ -22,6 +22,88 @@ from datalake.symbols import SymbolRenameResolver
 
 logger = logging.getLogger("datalake.doctor")
 
+WAVE6_DATASET_SPECS: dict[str, dict[str, Any]] = {
+    "sovereign_yield_curve": {
+        "glob": "macro/sovereign_yield_curve.parquet",
+        "is_yearly": False,
+        "date_cols": ("as_of_date", "date", "Date"),
+        "required_col_groups": (
+            ("as_of_date", "date", "Date"),
+            ("tenor_years", "tenor", "Tenor"),
+            ("yield_pct", "yield", "Yield_Pct"),
+        ),
+        "stale_floor_days": 75,
+    },
+    "india_cpi": {
+        "glob": "macro/india_cpi.parquet",
+        "is_yearly": False,
+        "date_cols": ("period_month", "month", "date", "Date", "period_date"),
+        "required_col_groups": (
+            ("period_month", "month", "date", "Date", "period_date"),
+            ("cpi_combined", "cpi_index", "index_value", "CPI_Combined"),
+        ),
+        "stale_floor_days": 75,
+    },
+    "amfi_ter_map": {
+        "glob": "mutual_funds/amfi_ter_map.parquet",
+        "is_yearly": False,
+        "date_cols": ("as_of_date", "effective_date", "date", "Date"),
+        "required_col_groups": (
+            ("as_of_date", "effective_date", "date", "Date"),
+            ("scheme_code", "SchemeCode", "isin", "ISIN"),
+            ("regular_ter_pct", "ter_regular_pct", "ter_pct", "TER_Pct"),
+            ("direct_ter_pct", "ter_direct_pct", "ter_pct", "TER_Pct"),
+        ),
+        "stale_floor_days": 90,
+    },
+    "scheme_holdings": {
+        "glob": "mutual_funds/scheme_holdings_*.parquet",
+        "is_yearly": False,
+        "date_cols": ("disclosure_month", "as_of_date", "month_end", "date", "Date"),
+        "required_col_groups": (
+            ("disclosure_month", "as_of_date", "month_end", "date", "Date"),
+            ("scheme_code", "SchemeCode", "scheme_name", "SchemeName"),
+            ("isin", "ISIN", "instrument_name"),
+            ("weight_pct", "pct_to_nav", "Weight_Pct"),
+        ),
+        "stale_floor_days": 90,
+    },
+    "sec112a_fmv_2018": {
+        "glob": "reference/sec112a_fmv_2018.parquet",
+        "is_yearly": False,
+        "date_cols": ("trade_date",),
+        "required_col_groups": (
+            ("isin",),
+            ("nse_symbol",),
+            ("bse_code",),
+            ("trade_date",),
+            ("high_price_inr",),
+            ("close_price_inr",),
+            ("fmv_inr",),
+            ("exchange_source",),
+        ),
+        "stale_floor_days": None,
+    },
+    "iv_surface": {
+        "glob": "derivatives/iv_surface_*.parquet",
+        "is_yearly": True,
+        "date_cols": ("trade_date",),
+        "required_col_groups": (
+            ("trade_date",),
+            ("underlying",),
+            ("expiry_date",),
+            ("dte",),
+            ("spot",),
+            ("atm_strike",),
+            ("atm_iv",),
+            ("skew_25d",),
+            ("pcr_oi",),
+            ("max_pain_strike",),
+        ),
+        "stale_floor_days": 30,
+    },
+}
+
 
 def measure_turnover_unit(
     df: pd.DataFrame,
@@ -251,15 +333,21 @@ class _AuditDatasetsDict(dict):
         return super().__contains__(key)
 
     def __getitem__(self, key: Any) -> Any:
-        if key == "macro" and not super().__contains__(key):
-            if super().__contains__("macro_fx") or super().__contains__("macro_rates"):
-                return self._legacy_macro_view()
+        if (
+            key == "macro"
+            and not super().__contains__(key)
+            and (super().__contains__("macro_fx") or super().__contains__("macro_rates"))
+        ):
+            return self._legacy_macro_view()
         return super().__getitem__(key)
 
     def get(self, key: Any, default: Any = None) -> Any:
-        if key == "macro" and not super().__contains__(key):
-            if super().__contains__("macro_fx") or super().__contains__("macro_rates"):
-                return self._legacy_macro_view()
+        if (
+            key == "macro"
+            and not super().__contains__(key)
+            and (super().__contains__("macro_fx") or super().__contains__("macro_rates"))
+        ):
+            return self._legacy_macro_view()
         return super().get(key, default)
 
 
@@ -820,7 +908,7 @@ class LakeDoctor:
             ts = pd.to_datetime(d_df[date_col], format="mixed", errors="coerce").dropna()
             if ts.empty:
                 return None, None, set()
-            yrs = set(int(y) for y in ts.dt.year.unique()) if need_all_years else set()
+            yrs = {int(y) for y in ts.dt.year.unique()} if need_all_years else set()
             return ts.min().date(), ts.max().date(), yrs
 
         for cat_name, glob_pat, is_yearly, inception_yr, date_cols, stale_limit in specs:
@@ -956,6 +1044,19 @@ class LakeDoctor:
                 "issues": issues,
             }
 
+        # Optional Wave 6 datasets: audit only when present on disk so minimal 22-dataset lakes remain unaffected
+        for w6_name, w6_spec in WAVE6_DATASET_SPECS.items():
+            if list(self.cfg.root_dir.glob(w6_spec["glob"])):
+                w6_entry, w6_p0 = self._audit_wave6_spec(
+                    w6_name,
+                    w6_spec,
+                    stale_days=stale_days,
+                    check_staleness=check_staleness,
+                    today=today,
+                )
+                datasets[w6_name] = w6_entry
+                p0_issues.extend(w6_p0)
+
         healthy_cnt = sum(1 for d in datasets.values() if d["status"] == "healthy")
         degraded_cnt = sum(1 for d in datasets.values() if d["status"] == "degraded")
         missing_cnt = sum(1 for d in datasets.values() if d["status"] == "missing")
@@ -969,6 +1070,147 @@ class LakeDoctor:
                 "healthy": healthy_cnt,
                 "degraded": degraded_cnt,
                 "missing": missing_cnt,
+                "p0_issue_count": len(p0_issues),
+            },
+            "p0_issues": p0_issues,
+            "datasets": datasets,
+        }
+
+    def _audit_wave6_spec(
+        self,
+        cat_name: str,
+        spec: dict[str, Any],
+        *,
+        stale_days: int = 30,
+        check_staleness: bool = True,
+        today: date | None = None,
+    ) -> tuple[dict[str, Any], list[str]]:
+        import pyarrow.parquet as pq_mod
+
+        ref_today = today or today_ist()
+        matched_files = sorted(self.cfg.root_dir.glob(spec["glob"]))
+        if not matched_files:
+            return (
+                {
+                    "files": 0,
+                    "earliest_date": None,
+                    "latest_date": None,
+                    "missing_years": [],
+                    "schema_variants": 0,
+                    "row_count": 0,
+                    "status": "absent",
+                    "issues": [],
+                },
+                [],
+            )
+
+        issues: list[str] = []
+        p0_issues: list[str] = []
+        row_count = 0
+        earliest: date | None = None
+        latest: date | None = None
+        schema_sigs: set[tuple[tuple[str, str], ...]] = set()
+        date_cols: tuple[str, ...] = spec["date_cols"]
+        req_groups: tuple[tuple[str, ...], ...] = spec["required_col_groups"]
+        is_yearly = bool(spec.get("is_yearly", False))
+        stale_floor = spec.get("stale_floor_days")
+        stale_limit = max(int(stale_days), int(stale_floor)) if stale_floor is not None else None
+
+        for pq_path in matched_files:
+            try:
+                pf = pq_mod.ParquetFile(pq_path)
+            except Exception as exc:  # noqa: BLE001
+                msg = f"Unreadable/corrupt parquet {pq_path.name}: {exc}"
+                issues.append(msg)
+                p0_issues.append(f"{cat_name}: {msg}")
+                continue
+
+            row_count += int(pf.metadata.num_rows)
+            arrow_schema = pf.schema_arrow
+            schema_sigs.add(tuple((f.name, str(f.type)) for f in arrow_schema))
+            col_names = set(pf.schema.names)
+
+            unnamed = [f.name for f in arrow_schema if f.name.strip().startswith("Unnamed:")]
+            if unnamed:
+                msg = f"Junk Unnamed: columns in {pq_path.name}: {unnamed}"
+                issues.append(msg)
+                p0_issues.append(f"{cat_name}: {msg}")
+
+            missing_cols = [grp[0] for grp in req_groups if not any(c in col_names for c in grp)]
+            if missing_cols:
+                msg = f"Missing required columns in {pq_path.name}: {missing_cols}"
+                issues.append(msg)
+                p0_issues.append(f"{cat_name}: {msg}")
+
+            date_col = next((c for c in date_cols if c in col_names), None)
+            if date_col is not None and pf.metadata.num_rows > 0:
+                try:
+                    d_df = pd.read_parquet(pq_path, columns=[date_col])
+                    ts = pd.to_datetime(d_df[date_col], format="mixed", errors="coerce").dropna()
+                    if not ts.empty:
+                        f_min = ts.min().date()
+                        f_max = ts.max().date()
+                        if earliest is None or f_min < earliest:
+                            earliest = f_min
+                        if latest is None or f_max > latest:
+                            latest = f_max
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("[Audit Wave6] Date scan failed for %s: %s", pq_path.name, exc)
+
+        schema_variants = len(schema_sigs) if is_yearly else (1 if matched_files else 0)
+        if is_yearly and schema_variants > 1:
+            msg = f"Multi-schema drift: {schema_variants} distinct schemas across {len(matched_files)} yearly partitions"
+            issues.append(msg)
+            p0_issues.append(f"{cat_name}: {msg}")
+
+        if row_count == 0:
+            msg = "All parquet files are empty (0 rows)"
+            issues.append(msg)
+            p0_issues.append(f"{cat_name}: {msg}")
+        elif check_staleness and stale_limit is not None and latest is not None:
+            age_days = (ref_today - latest).days
+            if age_days > stale_limit:
+                msg = f"Stale data: latest_date {latest.isoformat()} is {age_days} days old (> {stale_limit}d)"
+                issues.append(msg)
+                p0_issues.append(f"{cat_name}: {msg}")
+
+        status = "degraded" if issues else "healthy"
+        return (
+            {
+                "files": len(matched_files),
+                "earliest_date": earliest.isoformat() if earliest else None,
+                "latest_date": latest.isoformat() if latest else None,
+                "missing_years": [],
+                "schema_variants": schema_variants,
+                "row_count": row_count,
+                "status": status,
+                "issues": issues,
+            },
+            p0_issues,
+        )
+
+    def audit_wave6_datasets(self, *, stale_days: int = 30) -> dict[str, Any]:
+        """Audit optional Wave 6 Parquet datasets (`absent` when not on disk; never breaks minimal lakes)."""
+        today = today_ist()
+        datasets: dict[str, dict[str, Any]] = {}
+        p0_issues: list[str] = []
+        for cat_name, spec in WAVE6_DATASET_SPECS.items():
+            entry, cat_p0 = self._audit_wave6_spec(
+                cat_name,
+                spec,
+                stale_days=stale_days,
+                check_staleness=True,
+                today=today,
+            )
+            datasets[cat_name] = entry
+            p0_issues.extend(cat_p0)
+        return {
+            "checked_at": datetime.now(IST).isoformat(),
+            "summary": {
+                "total_datasets": len(datasets),
+                "healthy": sum(1 for d in datasets.values() if d["status"] == "healthy"),
+                "degraded": sum(1 for d in datasets.values() if d["status"] == "degraded"),
+                "absent": sum(1 for d in datasets.values() if d["status"] == "absent"),
                 "p0_issue_count": len(p0_issues),
             },
             "p0_issues": p0_issues,

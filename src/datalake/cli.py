@@ -400,7 +400,7 @@ def print_audit_report(report: dict) -> None:
         issues_str = "; ".join(meta["issues"]) if meta["issues"] else "-"
         print(
             f"{name:<20} | {meta['status']:<8} | {meta['files']:>5} | {meta['row_count']:>12,} | "
-            f"{str(meta['earliest_date'] or '-'):<10} | {str(meta['latest_date'] or '-'):<10} | "
+            f"{meta['earliest_date'] or '-'!s:<10} | {meta['latest_date'] or '-'!s:<10} | "
             f"{meta['schema_variants']:>7} | {len(meta['missing_years']):>11} | {issues_str}"
         )
     print("-" * 118)
@@ -410,7 +410,139 @@ def print_audit_report(report: dict) -> None:
     )
 
 
-def main(argv: list[str] | None = None) -> None:
+async def run_sync_wave6(
+    cfg: LakeConfig,
+    *,
+    as_of_date: date | None = None,
+    iv_year: int | None = None,
+    risk_free_rate: float = 0.065,
+    disclosure_month: str | None = None,
+    mf_sources_json: Path | None = None,
+) -> dict[str, int]:
+    """Run all 6 Wave 6 official live fetchers and derived local builders via LakeEngine."""
+    from datalake.engine import UnifiedLakeEngine
+
+    cfg.ensure_dirs()
+    mf_sources = None
+    if mf_sources_json is not None:
+        raw_sources = json.loads(mf_sources_json.read_text(encoding="utf-8"))
+        if isinstance(raw_sources, list):
+            mf_sources = raw_sources
+
+    eng = UnifiedLakeEngine(cfg.root_dir)
+    try:
+        return await eng.sync_wave6(
+            as_of_date=as_of_date,
+            mf_sources=mf_sources,
+            disclosure_month=disclosure_month,
+            iv_year=iv_year,
+            risk_free_rate=risk_free_rate,
+        )
+    finally:
+        eng.close()
+
+
+async def run_sync_macro_wave6(
+    cfg: LakeConfig,
+    *,
+    as_of_date: date | None = None,
+) -> dict[str, int]:
+    """Sync official FBIL Sovereign Yield Curve and MoSPI All-India Combined CPI."""
+    from datalake.engine import UnifiedLakeEngine
+
+    cfg.ensure_dirs()
+    eng = UnifiedLakeEngine(cfg.root_dir)
+    try:
+        async with ResilientHTTPClient() as http:
+            yc_rows = await eng.sync_sovereign_yield_curve(http, as_of_date=as_of_date)
+            cpi_rows = await eng.sync_india_cpi(http)
+        return {"sovereign_yield_curve": yc_rows, "india_cpi": cpi_rows}
+    finally:
+        eng.close()
+
+
+async def run_sync_mf_ter(
+    cfg: LakeConfig,
+    *,
+    as_of_date: date | None = None,
+) -> int:
+    """Sync official AMFI TER & Direct<->Regular scheme map."""
+    from datalake.engine import UnifiedLakeEngine
+
+    cfg.ensure_dirs()
+    eng = UnifiedLakeEngine(cfg.root_dir)
+    try:
+        return await eng.sync_amfi_ter_map(as_of_date=as_of_date)
+    finally:
+        eng.close()
+
+
+def run_build_fmv_2018(
+    cfg: LakeConfig,
+    *,
+    trade_date: date = date(2018, 1, 31),
+) -> int:
+    """Build Section 112A 31-Jan-2018 grandfathering FMV Parquet from local Bhavcopies."""
+    from datalake.engine import UnifiedLakeEngine
+
+    cfg.ensure_dirs()
+    eng = UnifiedLakeEngine(cfg.root_dir)
+    try:
+        return eng.build_sec112a_fmv_2018(trade_date=trade_date)
+    finally:
+        eng.close()
+
+
+def run_build_iv_surface(
+    cfg: LakeConfig,
+    *,
+    year: int | None = None,
+    risk_free_rate: float = 0.065,
+) -> int:
+    """Build deterministic EOD IV surface Parquets from local NSE/BSE F&O Parquets."""
+    from datalake.engine import UnifiedLakeEngine
+
+    cfg.ensure_dirs()
+    eng = UnifiedLakeEngine(cfg.root_dir)
+    try:
+        return eng.build_eod_iv_surface(year=year, risk_free_rate=risk_free_rate)
+    finally:
+        eng.close()
+
+
+async def run_sync_mwpl(
+    cfg: LakeConfig,
+    *,
+    trade_date: date | None = None,
+) -> int:
+    """Sync official NSE F&O Market-Wide Position Limits (MWPL)."""
+    from datalake.engine import UnifiedLakeEngine
+
+    cfg.ensure_dirs()
+    eng = UnifiedLakeEngine(cfg.root_dir)
+    try:
+        return await eng.sync_mwpl(trade_date=trade_date)
+    finally:
+        eng.close()
+
+
+async def run_sync_rbi_wss(
+    cfg: LakeConfig,
+    *,
+    as_of_date: date | None = None,
+) -> int:
+    """Sync official RBI Weekly Statistical Supplement (Forex Reserves & M3)."""
+    from datalake.engine import UnifiedLakeEngine
+
+    cfg.ensure_dirs()
+    eng = UnifiedLakeEngine(cfg.root_dir)
+    try:
+        return await eng.sync_rbi_wss(as_of_date=as_of_date)
+    finally:
+        eng.close()
+
+
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="datalake", description="Complete Automated Indian Financial Data Lake")
     parser.add_argument("--data-dir", default="./data", help="Root directory for Parquet & SQLite state")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -504,6 +636,65 @@ def main(argv: list[str] | None = None) -> None:
     p_prn.add_argument("--tag", default="datalake-latest", help="Release tag (default: datalake-latest)")
     p_prn.add_argument("--staging-dir", default=None, help="Optional staging folder to inspect whether archive is split")
 
+    # 11. sync-wave6
+    p_w6 = sub.add_parser(
+        "sync-wave6",
+        help="Sync all 6 Wave 6 official datasets (FBIL yield curve, MoSPI CPI, AMFI TER, MF holdings, FMV 2018, IV surface)",
+    )
+    p_w6.add_argument("--as-of-date", default=None, help="Optional ISO date YYYY-MM-DD for FBIL/AMFI endpoints")
+    p_w6.add_argument("--iv-year", type=int, default=None, help="Optional F&O year for EOD IV surface build")
+    p_w6.add_argument("--risk-free-rate", type=float, default=0.065, help="Risk-free rate for Black-Scholes IV (default: 0.065)")
+    p_w6.add_argument("--disclosure-month", default=None, help="Optional disclosure month YYYY-MM for AMC MF holdings")
+    p_w6.add_argument("--mf-sources-json", default=None, help="Optional JSON file listing official AMC {amc, url, scheme_code} entries")
+
+    # 12. sync-macro-wave6
+    p_mw6 = sub.add_parser(
+        "sync-macro-wave6",
+        help="Sync official FBIL Sovereign Yield Curve and MoSPI All-India Combined CPI",
+    )
+    p_mw6.add_argument("--as-of-date", default=None, help="Optional ISO date YYYY-MM-DD for FBIL yield curve")
+
+    # 13. sync-mf-ter
+    p_ter = sub.add_parser(
+        "sync-mf-ter",
+        help="Sync official AMFI Mutual Fund TER & Direct<->Regular scheme map",
+    )
+    p_ter.add_argument("--as-of-date", default=None, help="Optional ISO date YYYY-MM-DD for AMFI TER snapshot")
+
+    # 14. build-fmv-2018
+    p_fmv = sub.add_parser(
+        "build-fmv-2018",
+        help="Build Section 112A 31-Jan-2018 grandfathering FMV Parquet from local NSE/BSE Bhavcopies",
+    )
+    p_fmv.add_argument("--trade-date", default="2018-01-31", help="Grandfathering trade date YYYY-MM-DD (default: 2018-01-31)")
+
+    # 15. build-iv-surface
+    p_iv = sub.add_parser(
+        "build-iv-surface",
+        help="Build deterministic EOD IV surface (ATM IV, 25d skew, PCR OI, Max Pain) from local F&O Parquets",
+    )
+    p_iv.add_argument("--year", type=int, default=None, help="Optional F&O year to build (default: all available years)")
+    p_iv.add_argument("--risk-free-rate", type=float, default=0.065, help="Risk-free rate for Black-Scholes IV (default: 0.065)")
+
+    # 16. sync-mwpl
+    p_mwpl = sub.add_parser(
+        "sync-mwpl",
+        help="Sync official NSE F&O Market-Wide Position Limits (MWPL) and ban-list flags",
+    )
+    p_mwpl.add_argument("--trade-date", default=None, help="Optional ISO trade date YYYY-MM-DD for NSE MWPL")
+
+    # 17. sync-rbi-wss
+    p_wss = sub.add_parser(
+        "sync-rbi-wss",
+        help="Sync official RBI Weekly Statistical Supplement (Forex Reserves & M3 money supply)",
+    )
+    p_wss.add_argument("--as-of-date", default=None, help="Optional ISO as-of date YYYY-MM-DD for RBI WSS")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = build_parser()
     args = parser.parse_args(argv)
     cfg = LakeConfig(root_dir=Path(args.data_dir).resolve())
 
@@ -617,6 +808,61 @@ def main(argv: list[str] | None = None) -> None:
     elif args.cmd == "prune-release":
         stg_d = Path(args.staging_dir).resolve() if args.staging_dir else None
         prune_retired_release_assets(cfg.root_dir, tag=args.tag, staging_dir=stg_d)
+    elif args.cmd == "sync-wave6":
+        try:
+            as_of_dt = date.fromisoformat(args.as_of_date) if args.as_of_date else None
+        except ValueError as exc:
+            parser.error(f"Invalid --as-of-date: {exc}")
+        mf_json_p = Path(args.mf_sources_json).resolve() if args.mf_sources_json else None
+        summary = asyncio.run(
+            run_sync_wave6(
+                cfg,
+                as_of_date=as_of_dt,
+                iv_year=args.iv_year,
+                risk_free_rate=args.risk_free_rate,
+                disclosure_month=args.disclosure_month,
+                mf_sources_json=mf_json_p,
+            )
+        )
+        print("Wave 6 Sync Summary:", json.dumps(summary))
+    elif args.cmd == "sync-macro-wave6":
+        try:
+            as_of_dt = date.fromisoformat(args.as_of_date) if args.as_of_date else None
+        except ValueError as exc:
+            parser.error(f"Invalid --as-of-date: {exc}")
+        summary = asyncio.run(run_sync_macro_wave6(cfg, as_of_date=as_of_dt))
+        print("Wave 6 Macro Sync Summary:", json.dumps(summary))
+    elif args.cmd == "sync-mf-ter":
+        try:
+            as_of_dt = date.fromisoformat(args.as_of_date) if args.as_of_date else None
+        except ValueError as exc:
+            parser.error(f"Invalid --as-of-date: {exc}")
+        rows = asyncio.run(run_sync_mf_ter(cfg, as_of_date=as_of_dt))
+        print(f"AMFI TER rows synced: {rows}")
+    elif args.cmd == "build-fmv-2018":
+        try:
+            td = date.fromisoformat(args.trade_date)
+        except ValueError as exc:
+            parser.error(f"Invalid --trade-date: {exc}")
+        rows = run_build_fmv_2018(cfg, trade_date=td)
+        print(f"Section 112A FMV rows built: {rows}")
+    elif args.cmd == "build-iv-surface":
+        rows = run_build_iv_surface(cfg, year=args.year, risk_free_rate=args.risk_free_rate)
+        print(f"EOD IV Surface rows built: {rows}")
+    elif args.cmd == "sync-mwpl":
+        try:
+            td = date.fromisoformat(args.trade_date) if args.trade_date else None
+        except ValueError as exc:
+            parser.error(f"Invalid --trade-date: {exc}")
+        rows = asyncio.run(run_sync_mwpl(cfg, trade_date=td))
+        print(f"NSE F&O MWPL rows synced: {rows}")
+    elif args.cmd == "sync-rbi-wss":
+        try:
+            as_of_dt = date.fromisoformat(args.as_of_date) if args.as_of_date else None
+        except ValueError as exc:
+            parser.error(f"Invalid --as-of-date: {exc}")
+        rows = asyncio.run(run_sync_rbi_wss(cfg, as_of_date=as_of_dt))
+        print(f"RBI WSS macro rows synced: {rows}")
 
 
 if __name__ == "__main__":

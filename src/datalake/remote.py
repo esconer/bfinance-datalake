@@ -11,7 +11,10 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from typing import Self
 
 import pandas as pd
 
@@ -23,6 +26,7 @@ from datalake.engine import (
     _sanitize_participant_df,
     _to_naive_timestamp,
 )
+from datalake.storage import parse_dates_ist_naive
 
 try:
     import duckdb
@@ -111,7 +115,7 @@ class RemoteLakeClient:
                 pass
             self.con = None
 
-    def __enter__(self) -> RemoteLakeClient:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
@@ -1220,8 +1224,8 @@ class RemoteLakeClient:
             with self._lock:
                 self._ticker_index_loaded = False
                 self._ticker_index = None
-                setattr(self, "_ticker_index_loaded_nse", False)
-                setattr(self, "_ticker_index_nse", None)
+                self._ticker_index_loaded_nse = False
+                self._ticker_index_nse = None
                 try:
                     import tempfile
                     tmp_cache_dir = self.cache_dir or (Path(tempfile.gettempdir()) / "bfinance_datalake_cache")
@@ -1253,16 +1257,12 @@ class RemoteLakeClient:
         if df.empty or "PeriodEnd" not in df.columns:
             return df.reset_index(drop=True)
         out = df.copy()
-        pe_iso = pd.to_datetime(out["PeriodEnd"], format="ISO8601", errors="coerce")
-        pe_mix = pd.to_datetime(out["PeriodEnd"], format="mixed", dayfirst=True, errors="coerce")
-        out["_pe_dt"] = pe_iso.fillna(pe_mix)
+        out["_pe_dt"] = parse_dates_ist_naive(out["PeriodEnd"])
         out["_pe_key"] = out["_pe_dt"].dt.strftime("%Y-%m-%d").fillna(
             out["PeriodEnd"].astype(str).str.strip()
         )
         if "FilingDate" in out.columns:
-            f_iso = pd.to_datetime(out["FilingDate"], format="ISO8601", errors="coerce")
-            f_mix = pd.to_datetime(out["FilingDate"], format="mixed", dayfirst=True, errors="coerce")
-            out["_f_dt"] = f_iso.fillna(f_mix).fillna(pd.Timestamp("1900-01-01"))
+            out["_f_dt"] = parse_dates_ist_naive(out["FilingDate"]).fillna(pd.Timestamp("1900-01-01"))
         else:
             out["_f_dt"] = pd.Timestamp("1900-01-01")
 
@@ -1333,18 +1333,17 @@ class RemoteLakeClient:
             if df.empty:
                 return df.reset_index(drop=True)
         if as_of is not None:
-            as_of_ts = pd.Timestamp(as_of).normalize()
+            as_of_ts = pd.Timestamp(as_of)
+            if as_of_ts.tzinfo is not None:
+                as_of_ts = as_of_ts.tz_convert("Asia/Kolkata").tz_localize(None)
+            as_of_ts = as_of_ts.normalize()
             f_dt = (
-                pd.to_datetime(df["FilingDate"], format="ISO8601", errors="coerce").fillna(
-                    pd.to_datetime(df["FilingDate"], format="mixed", dayfirst=True, errors="coerce")
-                )
+                parse_dates_ist_naive(df["FilingDate"])
                 if "FilingDate" in df.columns
                 else pd.Series(pd.NaT, index=df.index)
             )
             pe_dt = (
-                pd.to_datetime(df["PeriodEnd"], format="ISO8601", errors="coerce").fillna(
-                    pd.to_datetime(df["PeriodEnd"], format="mixed", dayfirst=True, errors="coerce")
-                )
+                parse_dates_ist_naive(df["PeriodEnd"])
                 if "PeriodEnd" in df.columns
                 else pd.Series(pd.NaT, index=df.index)
             )

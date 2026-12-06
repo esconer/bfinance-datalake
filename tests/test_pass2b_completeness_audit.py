@@ -17,7 +17,8 @@ from unittest.mock import AsyncMock, patch
 import pandas as pd
 import pytest
 
-from datalake.cli import BACKFILL_DATASETS, main as cli_main, run_backfill
+from datalake.cli import BACKFILL_DATASETS, run_backfill
+from datalake.cli import main as cli_main
 from datalake.config import LakeConfig, today_ist
 from datalake.doctor import LakeDoctor
 from datalake.storage import NUMERIC_FLOAT_COLS, read_table_safe, sanitize_for_parquet, write_parquet_atomic
@@ -380,10 +381,10 @@ class TestCliUpgrades:
             assert sy == 2000
             assert ey == 2015
 
-        assert BACKFILL_DATASETS == {
+        assert {
             "equities", "fo", "indices", "amfi", "participant_oi",
             "participant_vol", "deals", "insider_pit", "actions", "xbrl", "macro",
-        }
+        } == BACKFILL_DATASETS
 
     def test_run_backfill_datasets_filter_and_unclamped_concalls(self, tmp_path: Path) -> None:
         cfg = LakeConfig(root_dir=tmp_path)

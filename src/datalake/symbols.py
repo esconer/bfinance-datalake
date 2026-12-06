@@ -34,7 +34,7 @@ class SymbolRenameResolver:
             self._fwd_edges[k].sort(key=lambda x: x[0])
 
     @classmethod
-    def from_lake(cls, lake_dir: Path | str = "./data") -> "SymbolRenameResolver":
+    def from_lake(cls, lake_dir: Path | str = "./data") -> SymbolRenameResolver:
         p = Path(lake_dir).resolve() / "universe" / "nse_symbol_changes.parquet"
         if p.exists():
             return cls(read_table_safe(p))

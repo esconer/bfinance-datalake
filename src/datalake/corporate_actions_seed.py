@@ -64,8 +64,7 @@ def _normalize_key(symbol_or_scrip: str | int) -> str:
     for sfx in (".NS", ".BO", ".NSE", ".BSE"):
         if key.endswith(sfx):
             key = key[: -len(sfx)].strip()
-    if key.endswith(".0"):
-        key = key[:-2]
+    key = key.removesuffix(".0")
     return key
 
 
@@ -86,7 +85,7 @@ def get_seed_actions(symbol_or_scrip: str | int, exchange: str = "NSE") -> pd.Da
         bse_code = str(row["bse_code"]).strip()
 
         if exch == "BSE":
-            is_match = (key == bse_code) or (key == nse_sym) or (key in aliases)
+            is_match = key in (bse_code, nse_sym) or key in aliases
         else:
             is_match = (key == nse_sym) or (key in aliases)
 

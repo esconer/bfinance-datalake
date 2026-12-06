@@ -9,13 +9,12 @@ import pytest
 
 from datalake.adjuster import OHLCVAdjuster
 from datalake.engine import (
-    UnifiedLakeEngine,
     _PARTICIPANT_NUMERIC_COLS,
+    UnifiedLakeEngine,
     _canonicalize_fo_instrument_type,
     _sanitize_participant_df,
 )
 from datalake.remote import RemoteLakeClient
-
 
 # ---------------------------------------------------------------------------
 # 1. F&O Cross-Era Continuity (OptionType IN ('XX', 'FF') + UDiFF Cutover)

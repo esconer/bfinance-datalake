@@ -29,10 +29,10 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Install dependencies
-        run: uv sync
+        run: uv sync --locked
 
       - name: Lint with ruff
-        run: uv run --with pytest --with pytest-asyncio --with ruff ruff check --select E9,F,B023 src tests
+        run: uv run --with pytest --with pytest-asyncio --with ruff ruff check src tests
 
       - name: Run test suite
         env:

@@ -7,7 +7,6 @@ NSE/BSE notices phrase a reverse split both as "Face Value Split ..." and as
 
 from datalake.scrapers.universe_actions import parse_action_purpose
 
-
 EXPECTED_CONSOLIDATION = {
     "ActionType": "CONSOLIDATION",
     "SplitFromFV": 1.0,

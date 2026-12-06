@@ -121,7 +121,7 @@ def _is_valid_xbrl_url(url: str | None) -> bool:
     if not url:
         return False
     s = str(url).strip()
-    if not s.startswith("http") or s.endswith("/-") or s.endswith("-"):
+    if not s.startswith("http") or s.endswith(("/-", "-")):
         return False
     return s.lower().endswith((".xml", ".html"))
 
@@ -132,8 +132,7 @@ def _is_html_response(text: str | None) -> bool:
         return False
     head = str(text).lstrip()[:512].lower()
     return (
-        head.startswith("<!doctype html")
-        or head.startswith("<html")
+        head.startswith(("<!doctype html", "<html"))
         or "<!doctype html" in head
         or "<html" in head
     )

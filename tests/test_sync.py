@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
+
 import pandas as pd
 
 from datalake.engine import UnifiedLakeEngine
@@ -282,6 +283,7 @@ class TestSyncEngine(unittest.TestCase):
 
     def test_dossier_pack_scrip_code_always_overrides_symbol_for_tcs(self):
         import zlib
+
         from datalake.remote import RemoteLakeClient
         from datalake.sync import build_company_dossier_pack
 

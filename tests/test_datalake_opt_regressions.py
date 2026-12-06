@@ -10,8 +10,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from datalake.adjuster import OHLCVAdjuster
 from datalake import cli
+from datalake.adjuster import OHLCVAdjuster
 from datalake.engine import UnifiedLakeEngine
 from datalake.scrapers.macro import _parse_frankfurter_fx
 from datalake.storage import upsert_parquet_partition, write_parquet_atomic

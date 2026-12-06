@@ -97,7 +97,7 @@ class _FakeResp:
     def __init__(self, status_code: int = 200, text: str = "", content: bytes = b""):
         self.status_code = status_code
         self.text = text
-        self.content = content if content else text.encode("utf-8")
+        self.content = content or text.encode("utf-8")
 
     def raise_for_status(self) -> None:
         if self.status_code >= 400:

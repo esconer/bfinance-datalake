@@ -8,6 +8,7 @@ import zipfile
 from datetime import date, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
+
 import pandas as pd
 
 from datalake.adjuster import OHLCVAdjuster
@@ -364,7 +365,7 @@ def test_bug_fix_2_audit_suite():
                     )
                 return SimpleHTTPResponse(
                     status_code=200,
-                    content='{"Table":[{"year":"2026","file_name":"report_2026.pdf"}]}'.encode(),
+                    content=b'{"Table":[{"year":"2026","file_name":"report_2026.pdf"}]}',
                 )
 
         dd = DealsAndDocumentsScraper(_MockARHttp(), state, cfg)
@@ -610,6 +611,7 @@ def test_after_fix_2_audit_suite():
 
 def test_nsearchives_resilience_and_uncaught_guards():
     from unittest.mock import AsyncMock, MagicMock
+
     from datalake.http_client import ResilientHTTPClient
 
     # 1. Verify 404 responses from nsearchives reset fail streak to 0 and do not trip circuit breaker
@@ -1076,13 +1078,13 @@ def test_nse_specific_extensions_and_bse_separation():
 
 
 def test_ten_bug_fixes_verification_suite():
+    from datalake.engine import UnifiedLakeEngine
     from datalake.finengine_bridge import (
         _first_finite,
+        build_research_profile,
         compute_piotroski_score,
         transpose_financials_to_statement,
-        build_research_profile,
     )
-    from datalake.engine import UnifiedLakeEngine
     from datalake.remote import RemoteLakeClient
 
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -1300,9 +1302,9 @@ def test_ten_bug_fixes_verification_suite():
 
 def test_bugs_11_to_15_verification_suite():
     from datalake.cli import _resolve_published_eod_end
+    from datalake.doctor import LakeDoctor
     from datalake.engine import UnifiedLakeEngine
     from datalake.sync import build_company_dossier_pack
-    from datalake.doctor import LakeDoctor
 
     with tempfile.TemporaryDirectory() as tmpdir:
         cfg = LakeConfig(root_dir=Path(tmpdir))
@@ -1427,13 +1429,13 @@ def test_bugs_11_to_15_verification_suite():
 
 
 def test_scratch_6_11_26_recommendations_suite():
+    from datalake.engine import UnifiedLakeEngine
     from datalake.finengine_bridge import (
-        compute_forensic_ratios,
-        transpose_financials_to_statement,
         build_ai_context_india,
         build_research_profile,
+        compute_forensic_ratios,
+        transpose_financials_to_statement,
     )
-    from datalake.engine import UnifiedLakeEngine
 
     # 1. Test ResilientHTTPClient prefetch_archives_via_proxy
     client = ResilientHTTPClient()

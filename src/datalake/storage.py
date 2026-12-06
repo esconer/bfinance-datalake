@@ -203,6 +203,72 @@ def _strip_tz_to_naive(s: pd.Series) -> pd.Series:
     return pd.to_datetime(s, errors="coerce", utc=True).dt.tz_localize(None)
 
 
+_ISO_DATE_PREFIX_RE = re.compile(r"^\d{4}[-/]")
+
+
+def parse_indian_date(val: object) -> pd.Timestamp:
+    """Parse a single ISO, Indian DD-MM-YYYY, or tz-aware/naive date into an IST-naive normalized Timestamp."""
+    if val is None or val is pd.NA:
+        return pd.NaT
+    if isinstance(val, (float, np.floating)) and math.isnan(float(val)):
+        return pd.NaT
+    if not isinstance(val, str):
+        try:
+            ts = pd.Timestamp(val)
+        except (ValueError, TypeError):
+            return pd.NaT
+        if pd.isna(ts):
+            return pd.NaT
+        if ts.tzinfo is not None:
+            ts = ts.tz_convert("Asia/Kolkata").tz_localize(None)
+        return ts.normalize()
+
+    s = val.strip()
+    if not s:
+        return pd.NaT
+    if _ISO_DATE_PREFIX_RE.match(s):
+        ts = pd.to_datetime(s, format="ISO8601", errors="coerce")
+        if pd.isna(ts):
+            ts = pd.to_datetime(s, format="mixed", yearfirst=True, errors="coerce")
+    else:
+        ts = pd.to_datetime(s, format="mixed", dayfirst=True, errors="coerce")
+    if pd.isna(ts):
+        return pd.NaT
+    if ts.tzinfo is not None:
+        ts = ts.tz_convert("Asia/Kolkata").tz_localize(None)
+    return ts.normalize()
+
+
+def parse_dates_ist_naive(series: pd.Series) -> pd.Series:
+    """Parse ISO8601, Indian DD-MM-YYYY, and mixed-timezone date Series into IST-naive normalized datetime64[ns]."""
+    if isinstance(series.dtype, pd.DatetimeTZDtype):
+        return series.dt.tz_convert("Asia/Kolkata").dt.tz_localize(None).dt.normalize()
+    if pd.api.types.is_datetime64_any_dtype(series):
+        return series.dt.normalize()
+    if series.empty:
+        return pd.Series(dtype="datetime64[ns]", index=series.index)
+
+    try:
+        parsed = pd.to_datetime(series, format="ISO8601", errors="coerce")
+    except (ValueError, TypeError):
+        return pd.to_datetime(series.map(parse_indian_date), errors="coerce").dt.normalize()
+
+    if parsed.dtype == object:
+        return pd.to_datetime(series.map(parse_indian_date), errors="coerce").dt.normalize()
+    if isinstance(parsed.dtype, pd.DatetimeTZDtype):
+        parsed = parsed.dt.tz_convert("Asia/Kolkata").dt.tz_localize(None)
+
+    missing = parsed.isna()
+    if missing.any():
+        try:
+            fallback = pd.to_datetime(series[missing].map(parse_indian_date), errors="coerce")
+        except (ValueError, TypeError):
+            fallback = pd.Series(pd.NaT, index=series[missing].index, dtype="datetime64[ns]")
+        parsed = parsed.where(~missing, fallback)
+
+    return parsed.dt.normalize()
+
+
 def sanitize_for_parquet(df: pd.DataFrame) -> pd.DataFrame:
     """Ensure numeric action columns are float64, scrub +/-Inf to NaN, normalize tz-aware datetimes, and normalize object columns for Parquet serialization."""
     out = df.copy()

@@ -14,7 +14,8 @@ Adheres strictly to the `bfinance` & `finengine` honesty contract:
 from __future__ import annotations
 
 import math
-from typing import Any, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -697,7 +698,7 @@ def format_shareholding_for_finengine(shp_df: pd.DataFrame, symbol: str = "") ->
 
     return {
         "symbol": symbol,
-        "total_quarters_available": int(len(df)),
+        "total_quarters_available": len(df),
         "quarterly": _build_block(q_sub),
         "yearly": _build_block(y_sub),
     }
@@ -748,10 +749,10 @@ def format_bhavcopy_records(eq_df: pd.DataFrame) -> list[dict[str, Any]]:
             "close": round(float(close_p), 4),
             "prev_close": round(float(prev_p), 4),
             "avg_price": round(float(vwap_p), 4),
-            "ttl_trd_qnty": int(round(float(vol))),
+            "ttl_trd_qnty": round(float(vol)),
             "turnover_lacs": round(float(turnover_lacs or 0.0), 4),
-            "no_of_trades": int(round(float(trades))),
-            "deliv_qty": int(round(float(deliv_q))) if deliv_q is not None else None,
+            "no_of_trades": round(float(trades)),
+            "deliv_qty": round(float(deliv_q)) if deliv_q is not None else None,
             "deliv_per": round(float(deliv_pct), 2) if deliv_pct is not None else None,
         })
     return records

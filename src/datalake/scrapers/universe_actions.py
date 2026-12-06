@@ -3,6 +3,8 @@ from __future__ import annotations
 import io
 import logging
 import re
+from datetime import date
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -15,7 +17,7 @@ from datalake.http_client import (
     ResilientHTTPClient,
 )
 from datalake.state import StateStore
-from datalake.storage import upsert_parquet_partition, write_parquet_atomic
+from datalake.storage import parse_dates_ist_naive, upsert_parquet_partition, write_parquet_atomic
 
 logger = logging.getLogger("datalake.universe_actions")
 
@@ -282,7 +284,7 @@ class UniverseAndActionsScraper:
                         loaded_url = fetch_url
                         df_loaded = True
                         break
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001
                     logger.debug("[Security Master %s via %s] %s", name, fetch_url, exc)
 
             # NSE's static `SME_EQUITY_L.csv` is often truncated (<50 symbols); fall back to live Emerge API.
@@ -297,7 +299,7 @@ class UniverseAndActionsScraper:
                             loaded_bytes = em_resp.content
                             loaded_url = emerge_url
                             df_loaded = True
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001
                     logger.debug("[Security Master %s via live-analysis-emerge] %s", name, exc)
 
             if df_loaded and loaded_df is not None:
@@ -322,7 +324,7 @@ class UniverseAndActionsScraper:
                 sc_df = sc_df.dropna(subset=["ChangeDate"])
                 write_parquet_atomic(sc_df, self.cfg.root_dir / "universe" / "nse_symbol_changes.parquet")
                 self.state.record("security_master", "nse_symbol_changes", "OK", len(sc_df), sc_resp.content, sym_chg_url)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             logger.warning("[Symbol Changes] Skipped: %s", exc)
 
         # NSE-only: Enriched market universe with 52W high/low and pre-open volumes
@@ -364,7 +366,7 @@ class UniverseAndActionsScraper:
                             })
                             write_parquet_atomic(synth_eq, eq_master_path)
                             self.state.record("security_master", "nse_equity_master.parquet", "OK", len(synth_eq))
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             logger.warning("[NSE Market Universe] Skipped: %s", exc)
 
         # Fallback: If pre-open market data is unavailable, ensure nse_market_universe is populated from equity master
@@ -388,7 +390,7 @@ class UniverseAndActionsScraper:
                 write_parquet_atomic(synth_univ, market_univ_path)
                 self.state.record("security_master", "nse_market_universe", "OK", len(synth_univ))
                 logger.info("[NSE Market Universe] Synthesized %d securities from equity master", len(synth_univ))
-            except Exception as synth_exc:
+            except Exception as synth_exc:  # noqa: BLE001
                 logger.debug("[NSE Market Universe Synth] %s", synth_exc)
 
         bse_frames = []
@@ -403,7 +405,7 @@ class UniverseAndActionsScraper:
                     payload = b_resp.json()
                     if isinstance(payload, list) and payload:
                         bse_frames.append(pd.DataFrame(payload).assign(Status=status))
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 logger.warning("[BSE Scrip Master %s] Skipped: %s", status, exc)
 
         if bse_frames:
@@ -422,7 +424,7 @@ class UniverseAndActionsScraper:
                     cdf["IndexName"] = idx_name
                     cdf["SnapshotDate"] = pd.Timestamp(today)
                     const_frames.append(cdf)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 logger.warning("[Nifty Constituents %s] Skipped: %s", idx_name, exc)
 
         if const_frames:
@@ -474,7 +476,7 @@ class UniverseAndActionsScraper:
                         resp.content,
                         bm_url,
                     )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             logger.debug("[Board Meetings] %s", exc)
 
         ban_url = "https://nsearchives.nseindia.com/content/fo/fo_secban.csv"
@@ -510,7 +512,7 @@ class UniverseAndActionsScraper:
                         b_resp.content,
                         ban_url,
                     )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             logger.debug("[FO Ban List] %s", exc)
 
     async def sync_corporate_actions(
@@ -550,7 +552,7 @@ class UniverseAndActionsScraper:
                     frames.append(df)
                     self.state.record(dataset, key, "OK", len(df), resp.content, url)
                     logger.info("[BSE Corporate Actions %d] Fetched & parsed %d actions", year, len(df))
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 logger.warning("[BSE Corporate Actions %d] Failed: %s", year, exc)
 
         if frames:
@@ -604,7 +606,7 @@ class UniverseAndActionsScraper:
                     df = pd.concat([df.reset_index(drop=True), parsed_cols], axis=1)
                     frames.append(df)
                     self.state.record(dataset, key, "OK", len(df), resp.content, url)
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001
                     logger.warning("[NSE Corporate Actions %s %d] Failed: %s", idx_type, year, exc)
 
             if frames:
@@ -615,3 +617,197 @@ class UniverseAndActionsScraper:
                     sort_cols=["symbol", "ExDate"],
                     row_group_size=2_000,
                 )
+
+
+SEC112A_FMV_COLUMNS: tuple[str, ...] = (
+    "isin",
+    "nse_symbol",
+    "bse_code",
+    "trade_date",
+    "high_price_inr",
+    "close_price_inr",
+    "fmv_inr",
+    "exchange_source",
+)
+
+
+def _find_col(df: pd.DataFrame, candidates: tuple[str, ...]) -> str | None:
+    lookup = {str(c).strip().lower(): str(c) for c in df.columns}
+    for cand in candidates:
+        hit = lookup.get(cand.lower())
+        if hit is not None:
+            return hit
+    return None
+
+
+def _clean_positive_price(series: pd.Series) -> pd.Series:
+    num = pd.to_numeric(series, errors="coerce").replace([np.inf, -np.inf], np.nan).astype("float64")
+    return num.where(num > 0.0, np.nan)
+
+
+def _extract_sec112a_exchange_frame(
+    df: pd.DataFrame | None,
+    *,
+    exchange: str,
+    trade_date: date,
+) -> pd.DataFrame:
+    cols = ["isin", "code", "high", "close", "eff_fmv"]
+    if df is None or df.empty:
+        return pd.DataFrame(columns=cols)
+
+    work = df.copy()
+    date_col = _find_col(work, ("date", "timestamp", "trade_date", "traddt"))
+    if date_col is not None:
+        parsed_dt = parse_dates_ist_naive(work[date_col]).dt.date
+        work = work.loc[parsed_dt == trade_date].copy()
+        if work.empty:
+            return pd.DataFrame(columns=cols)
+
+    isin_col = _find_col(work, ("isin", "isin_code", "isin number", "isin_no"))
+    if isin_col is None:
+        return pd.DataFrame(columns=cols)
+
+    isin_s = work[isin_col].fillna("").astype(str).str.strip().str.upper()
+    valid_isin = (isin_s != "") & (~isin_s.isin({"NAN", "NONE", "NULL", "NA"}))
+    work = work.loc[valid_isin].copy()
+    if work.empty:
+        return pd.DataFrame(columns=cols)
+    work["_isin"] = isin_s.loc[valid_isin]
+
+    if exchange == "NSE":
+        code_col = _find_col(work, ("nse_symbol", "symbol", "tckrsymb"))
+    else:
+        code_col = _find_col(work, ("bse_code", "sc_code", "scripcode", "instrumentid", "fininstrmid", "symbol"))
+
+    if code_col is not None:
+        code_s = (
+            work[code_col]
+            .map(lambda v: None if pd.isna(v) else re.sub(r"\.0$", "", str(v).strip()))
+            .replace({"": None, "nan": None, "NaN": None, "None": None})
+        )
+        if exchange == "NSE":
+            code_s = code_s.map(lambda v: v.upper() if isinstance(v, str) else None)
+        work["_code"] = code_s
+    else:
+        work["_code"] = None
+
+    high_col = _find_col(work, ("high", "high_price_inr", "hghpric"))
+    close_col = _find_col(work, ("close", "close_price_inr", "clspric", "last"))
+
+    work["_high"] = _clean_positive_price(work[high_col]) if high_col is not None else np.nan
+    work["_close"] = _clean_positive_price(work[close_col]) if close_col is not None else np.nan
+    work["_eff"] = work["_high"].where(work["_high"].notna(), work["_close"])
+    work = work.loc[work["_eff"].notna() & (work["_eff"] > 0.0)].copy()
+    if work.empty:
+        return pd.DataFrame(columns=cols)
+
+    # Prefer EQ series when picking representative symbol for an ISIN with multiple series
+    series_col = _find_col(work, ("series",))
+    if series_col is not None:
+        work["_eq_rank"] = work[series_col].fillna("").astype(str).str.strip().str.upper().ne("EQ").astype(int)
+        work = work.sort_values(["_isin", "_eq_rank"], kind="mergesort")
+
+    grouped = (
+        work.groupby("_isin", sort=False, as_index=False)
+        .agg(
+            code=("_code", "first"),
+            high=("_high", "max"),
+            close=("_close", "max"),
+            eff_fmv=("_eff", "max"),
+        )
+        .rename(columns={"_isin": "isin"})
+    )
+    return grouped[cols]
+
+
+def build_sec112a_fmv_2018(
+    nse_bhav: pd.DataFrame,
+    bse_bhav: pd.DataFrame | None = None,
+    *,
+    trade_date: date = date(2018, 1, 31),
+) -> pd.DataFrame:
+    """
+    Compute official Indian IT Act Section 55(2)(ac) grandfathering FMV per ISIN as of 31-Jan-2018:
+    `fmv_inr = max(nse_high, bse_high)` across NSE and BSE Bhavcopies (falling back to close
+    only when high is missing, and never fabricating 0.0 for missing ISINs).
+    """
+    nse_agg = _extract_sec112a_exchange_frame(nse_bhav, exchange="NSE", trade_date=trade_date)
+    bse_agg = _extract_sec112a_exchange_frame(bse_bhav, exchange="BSE", trade_date=trade_date)
+
+    if nse_agg.empty and bse_agg.empty:
+        return pd.DataFrame(columns=list(SEC112A_FMV_COLUMNS))
+
+    merged = pd.merge(
+        nse_agg.rename(
+            columns={
+                "code": "nse_symbol",
+                "high": "nse_high",
+                "close": "nse_close",
+                "eff_fmv": "nse_eff",
+            }
+        ),
+        bse_agg.rename(
+            columns={
+                "code": "bse_code",
+                "high": "bse_high",
+                "close": "bse_close",
+                "eff_fmv": "bse_eff",
+            }
+        ),
+        on="isin",
+        how="outer",
+    )
+
+    has_nse = merged["nse_eff"].notna()
+    has_bse = merged["bse_eff"].notna()
+
+    high_arr = np.fmax(
+        merged["nse_high"].to_numpy(dtype="float64"),
+        merged["bse_high"].to_numpy(dtype="float64"),
+    )
+    close_arr = np.fmax(
+        merged["nse_close"].to_numpy(dtype="float64"),
+        merged["bse_close"].to_numpy(dtype="float64"),
+    )
+    fmv_arr = np.fmax(
+        merged["nse_eff"].to_numpy(dtype="float64"),
+        merged["bse_eff"].to_numpy(dtype="float64"),
+    )
+
+    exch_source = np.where(
+        has_nse & has_bse,
+        "NSE_BSE",
+        np.where(has_nse, "NSE", "BSE"),
+    )
+
+    out = pd.DataFrame(
+        {
+            "isin": merged["isin"].astype(str),
+            "nse_symbol": merged["nse_symbol"].where(merged["nse_symbol"].notna(), None),
+            "bse_code": merged["bse_code"].where(merged["bse_code"].notna(), None),
+            "trade_date": pd.Timestamp(trade_date),
+            "high_price_inr": high_arr,
+            "close_price_inr": close_arr,
+            "fmv_inr": fmv_arr,
+            "exchange_source": exch_source,
+        }
+    )
+    out = out.loc[np.isfinite(out["fmv_inr"]) & (out["fmv_inr"] > 0.0)].copy()
+    return out.sort_values("isin").reset_index(drop=True)[list(SEC112A_FMV_COLUMNS)]
+
+
+def write_sec112a_fmv_2018(lake_root: Path, df: pd.DataFrame) -> Path:
+    """Atomically upsert Section 112A 31-Jan-2018 FMV table into `reference/sec112a_fmv_2018.parquet`."""
+    target = Path(lake_root) / "reference" / "sec112a_fmv_2018.parquet"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if df is None or df.empty:
+        if not target.exists():
+            write_parquet_atomic(pd.DataFrame(columns=list(SEC112A_FMV_COLUMNS)), target)
+        return target
+    upsert_parquet_partition(
+        df[list(SEC112A_FMV_COLUMNS)],
+        target,
+        dedup_cols=["isin"],
+        sort_cols=["isin"],
+    )
+    return target

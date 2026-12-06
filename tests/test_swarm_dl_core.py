@@ -356,6 +356,40 @@ def test_remote_financials_as_of_null_filing_date_falls_back_to_period_end_plus_
         client.close()
 
 
+def test_financials_as_of_includes_same_day_intraday_filing_and_tz_aware_as_of(tmp_path: Path) -> None:
+    """Same-day intraday FilingDate timestamps and tz-aware as_of must match across engine and remote."""
+    (tmp_path / "fundamentals").mkdir(parents=True)
+    fin_df = pd.DataFrame([
+        {
+            "Symbol": "INFY",
+            "PeriodType": "Quarterly",
+            "PeriodEnd": "2025-06-30",
+            "FilingDate": "2025-07-14T14:30:00",
+            "NatureOfReport": "Consolidated",
+            "Sales_Cr": 41000.0,
+        },
+    ])
+    write_parquet_atomic(fin_df, tmp_path / "fundamentals" / "xbrl_financials.parquet")
+    tz_as_of = pd.Timestamp("2025-07-14", tz="Asia/Kolkata")
+
+    with UnifiedLakeEngine(tmp_path) as eng:
+        eng_str = eng.fundamentals("INFY", period_type="Quarterly", as_of="2025-07-14")
+        eng_tz = eng.fundamentals("INFY", period_type="Quarterly", as_of=tz_as_of)
+        eng_prev = eng.fundamentals("INFY", period_type="Quarterly", as_of="2025-07-13")
+
+    client = RemoteLakeClient("owner/repo", load_httpfs=False, use_pack=True)
+    try:
+        with patch.object(client, "dossier", return_value={"financials": fin_df.copy()}):
+            rem_str = client.financials("INFY", period_type="Quarterly", as_of="2025-07-14")
+            rem_tz = client.financials("INFY", period_type="Quarterly", as_of=tz_as_of)
+            rem_prev = client.financials("INFY", period_type="Quarterly", as_of="2025-07-13")
+            assert len(eng_str) == len(rem_str) == 1
+            assert len(eng_tz) == len(rem_tz) == 1
+            assert len(eng_prev) == len(rem_prev) == 0
+    finally:
+        client.close()
+
+
 # =============================================================================
 # 5. Date ASC sort parity & mixed date parsing in engine.py
 # =============================================================================

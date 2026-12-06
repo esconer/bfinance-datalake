@@ -3,16 +3,20 @@ from __future__ import annotations
 import logging
 import threading
 from collections import OrderedDict
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any, ClassVar
+
+if TYPE_CHECKING:
+    from typing import Self
 
 import pandas as pd
 
 from datalake.adjuster import OHLCVAdjuster
-from datalake.storage import HAS_PARQUET, read_table_safe, write_parquet_atomic
+from datalake.storage import HAS_PARQUET, parse_dates_ist_naive, read_table_safe, write_parquet_atomic
 
 logger = logging.getLogger("datalake.engine")
 
@@ -158,7 +162,7 @@ class UnifiedLakeEngine:
             except Exception as exc:
                 logger.debug("Ignoring DuckDB close error: %s", exc)
 
-    def __enter__(self) -> UnifiedLakeEngine:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
@@ -324,8 +328,7 @@ class UnifiedLakeEngine:
                     sc_list, isin_list, sname_list, sid_list, ind_list, fv_list
                 ):
                     sc = str(raw_sc or "").strip()
-                    if sc.endswith(".0"):
-                        sc = sc[:-2]
+                    sc = sc.removesuffix(".0")
                     isin_s = str(raw_isin or "").strip().upper()
                     isin_val = None if isin_s in ("", "NA", "NAN", "NONE") else isin_s
                     name = str(raw_sname or raw_sid or "").strip()
@@ -421,9 +424,9 @@ class UnifiedLakeEngine:
     def _strip_exchange_tag(query: str | int) -> tuple[str, str | None]:
         """Extract clean query and explicit exchange ('NSE', 'BSE', or None) from prefix/suffix."""
         q = str(query).strip().upper()
-        if q.endswith(".BO") or q.endswith(".BSE"):
+        if q.endswith((".BO", ".BSE")):
             return q.rsplit(".", 1)[0].strip(), "BSE"
-        if q.endswith(".NS") or q.endswith(".NSE"):
+        if q.endswith((".NS", ".NSE")):
             return q.rsplit(".", 1)[0].strip(), "NSE"
         if q.startswith("BSE:"):
             return q[4:].strip(), "BSE"
@@ -524,7 +527,7 @@ class UnifiedLakeEngine:
                         df = df[df[col] <= val]
         return df
 
-    _EQUITY_SERIES_PRIORITY = {"EQ": 0, "BE": 1, "BZ": 2, "SM": 3, "ST": 4, "BL": 5}
+    _EQUITY_SERIES_PRIORITY: ClassVar[dict[str, int]] = {"EQ": 0, "BE": 1, "BZ": 2, "SM": 3, "ST": 4, "BL": 5}
 
     @classmethod
     def _dedup_nse_equity_series(cls, df: pd.DataFrame) -> pd.DataFrame:
@@ -769,24 +772,27 @@ class UnifiedLakeEngine:
         if period_type:
             df = df[df["PeriodType"].astype(str).str.lower() == period_type.lower()].copy()
         f_dt = (
-            pd.to_datetime(df["FilingDate"], format="ISO8601", errors="coerce").fillna(
-                pd.to_datetime(df["FilingDate"], format="mixed", dayfirst=True, errors="coerce")
-            )
+            parse_dates_ist_naive(df["FilingDate"])
             if "FilingDate" in df.columns
             else pd.Series(pd.NaT, index=df.index)
         )
         if as_of is not None:
-            as_of_dt = pd.Timestamp(as_of).normalize()
-            pe_dt = pd.to_datetime(df["PeriodEnd"], format="ISO8601", errors="coerce").fillna(
-                pd.to_datetime(df["PeriodEnd"], format="mixed", dayfirst=True, errors="coerce")
+            as_of_dt = pd.Timestamp(as_of)
+            if as_of_dt.tzinfo is not None:
+                as_of_dt = as_of_dt.tz_convert("Asia/Kolkata").tz_localize(None)
+            as_of_dt = as_of_dt.normalize()
+            pe_dt = (
+                parse_dates_ist_naive(df["PeriodEnd"])
+                if "PeriodEnd" in df.columns
+                else pd.Series(pd.NaT, index=df.index)
             )
             eff_filing_dt = f_dt.where(f_dt.notna(), pe_dt + pd.Timedelta(days=45))
-            df = df[eff_filing_dt <= as_of_dt].copy()
+            df = df[eff_filing_dt.notna() & (eff_filing_dt <= as_of_dt)].copy()
             if df.empty:
                 return df
             f_dt = f_dt.loc[df.index]
         df["_f_dt"] = f_dt.fillna(pd.Timestamp("1900-01-01"))
-        df["_pe_dt"] = pd.to_datetime(df["PeriodEnd"], format="mixed", dayfirst=True, errors="coerce")
+        df["_pe_dt"] = parse_dates_ist_naive(df["PeriodEnd"]) if "PeriodEnd" in df.columns else pd.Series(pd.NaT, index=df.index)
         if "NatureOfReport" in df.columns and not df.empty:
             is_cons = df["NatureOfReport"].astype(str).str.lower().str.contains("consolidated")
             df["_nat_prio"] = is_cons if consolidated else ~is_cons
@@ -1280,6 +1286,38 @@ class UnifiedLakeEngine:
             return pd.DataFrame()
         return read_table_safe(p)
 
+    def fo_mwpl(
+        self,
+        symbol: str | None = None,
+        *,
+        in_ban_only: bool = False,
+        start: str | date | None = None,
+        end: str | date | None = None,
+    ) -> pd.DataFrame:
+        """Return official NSE F&O Market-Wide Position Limits (`derivatives/fo_mwpl.parquet`)."""
+        from datalake.scrapers.fo_eod import FO_MWPL_COLUMNS
+
+        p = self.root / "derivatives" / "fo_mwpl.parquet"
+        if not p.exists() or p.stat().st_size == 0:
+            return pd.DataFrame(columns=list(FO_MWPL_COLUMNS))
+        df = read_table_safe(p)
+        if df.empty:
+            return pd.DataFrame(columns=list(FO_MWPL_COLUMNS))
+        if "trade_date" in df.columns:
+            df["trade_date"] = pd.to_datetime(df["trade_date"], errors="coerce").dt.normalize()
+            df = df.dropna(subset=["trade_date"])
+            if start is not None:
+                df = df[df["trade_date"] >= _to_naive_timestamp(start)]
+            if end is not None:
+                df = df[df["trade_date"] <= _to_naive_timestamp(end)]
+        if symbol is not None and "symbol" in df.columns:
+            sym_u = str(symbol).strip().upper()
+            df = df[df["symbol"].astype(str).str.strip().str.upper() == sym_u]
+        if in_ban_only and "in_ban" in df.columns:
+            df = df[df["in_ban"].astype(bool)]
+        sort_cols = [c for c in ("trade_date", "symbol") if c in df.columns]
+        return df.sort_values(sort_cols).reset_index(drop=True) if sort_cols else df.reset_index(drop=True)
+
     def dossier(self, query: str | int) -> dict[str, pd.DataFrame]:
         """Return 360-degree company dossier combining all 8 non-price datasets for a symbol."""
         ident = self.resolve(query)
@@ -1500,7 +1538,7 @@ class UnifiedLakeEngine:
             return self._query_df_with_duck(base_df, "_snap", f"SELECT * FROM _snap {where}")
         return base_df
 
-    def _screener_row_for_symbol(self, symbol: str | int) -> "pd.Series | None":
+    def _screener_row_for_symbol(self, symbol: str | int) -> pd.Series | None:
         """Return the first screener row for `symbol` pushing Symbol filter directly into DuckDB."""
         esc = _escape_sql_literal(symbol)
         try:
@@ -1790,6 +1828,35 @@ class UnifiedLakeEngine:
     def macro_rates(self, start: str | date | None = None, end: str | date | None = None) -> pd.DataFrame:
         """Return Indian macro interest rates (`macro/india_macro_rates.parquet`: Repo, Short Rate, G-Sec)."""
         return self._read_macro_table("india_macro_rates.parquet", start=start, end=end)
+
+    def rbi_wss_macro(
+        self,
+        series: str | None = None,
+        *,
+        start: str | date | None = None,
+        end: str | date | None = None,
+    ) -> pd.DataFrame:
+        """Return official RBI Weekly Statistical Supplement macro data (`macro/rbi_wss_macro.parquet`)."""
+        from datalake.scrapers.macro import RBI_WSS_MACRO_COLS
+
+        p = self.root / "macro" / "rbi_wss_macro.parquet"
+        if not p.exists() or p.stat().st_size == 0:
+            return pd.DataFrame(columns=list(RBI_WSS_MACRO_COLS))
+        df = read_table_safe(p)
+        if df.empty:
+            return pd.DataFrame(columns=list(RBI_WSS_MACRO_COLS))
+        if "as_of_date" in df.columns:
+            df["as_of_date"] = pd.to_datetime(df["as_of_date"], errors="coerce").dt.normalize()
+            df = df.dropna(subset=["as_of_date"])
+            if start is not None:
+                df = df[df["as_of_date"] >= _to_naive_timestamp(start)]
+            if end is not None:
+                df = df[df["as_of_date"] <= _to_naive_timestamp(end)]
+        if series is not None and "series" in df.columns:
+            ser_u = str(series).strip().upper()
+            df = df[df["series"].astype(str).str.strip().str.upper() == ser_u]
+        sort_cols = [c for c in ("as_of_date", "series") if c in df.columns]
+        return df.sort_values(sort_cols).reset_index(drop=True) if sort_cols else df.reset_index(drop=True)
 
     def fii_dii_flows(self, start: str | date | None = None, end: str | date | None = None) -> pd.DataFrame:
         """Return daily Cash Market FII/FPI and DII net inflows/outflows (in Rs Crores)."""
@@ -2309,51 +2376,360 @@ class UnifiedLakeEngine:
             "concalls": "documents/concalls_and_filings.parquet",
             "fx_rates": "macro/fx_rates_inr.parquet",
             "macro_rates": "macro/india_macro_rates.parquet",
+            "sovereign_yield_curve": "macro/sovereign_yield_curve.parquet",
+            "india_cpi": "macro/india_cpi.parquet",
+            "amfi_ter_map": "mutual_funds/amfi_ter_map.parquet",
+            "scheme_holdings": "mutual_funds/scheme_holdings_*.parquet",
+            "sec112a_fmv_2018": "reference/sec112a_fmv_2018.parquet",
+            "iv_surface": "derivatives/iv_surface_*.parquet",
+            "fo_mwpl": "derivatives/fo_mwpl.parquet",
+            "rbi_wss_macro": "macro/rbi_wss_macro.parquet",
         }
         for view_name, glob_pat in views.items():
-            matches = list(self.root.glob(glob_pat))
-            if matches:
-                full_glob = str((self.root / glob_pat).as_posix())
-                if view_name in ("participant_oi", "participant_vol"):
-                    try:
-                        desc_rows = self._duck.execute(
-                            f"DESCRIBE SELECT * FROM read_parquet('{full_glob}', union_by_name=true)"
-                        ).fetchall()
-                        numeric_set = set(_PARTICIPANT_NUMERIC_COLS)
-                        select_parts = []
-                        for row in desc_rows:
-                            col_name = str(row[0])
-                            if col_name.strip().lower().startswith("unnamed:"):
-                                continue
-                            q_col = '"' + col_name.replace('"', '""') + '"'
-                            if col_name in numeric_set:
-                                select_parts.append(
-                                    f"TRY_CAST(REPLACE(TRIM(CAST({q_col} AS VARCHAR)), ',', '') AS DOUBLE) AS {q_col}"
-                                )
-                            else:
-                                select_parts.append(q_col)
-                        proj = ", ".join(select_parts) if select_parts else "*"
-                        self._duck.execute(
-                            f"CREATE OR REPLACE VIEW {view_name} AS SELECT {proj} FROM read_parquet('{full_glob}', union_by_name=true);"
-                        )
-                        continue
-                    except Exception as exc:
-                        logger.debug("Typed DuckDB view build failed for %s; falling back: %s", view_name, exc)
+            matches = [p for p in self.root.glob(glob_pat) if p.is_file() and p.stat().st_size > 0]
+            if not matches:
+                continue
+            full_glob = str((self.root / glob_pat).as_posix())
+            if view_name in ("participant_oi", "participant_vol"):
+                try:
+                    desc_rows = self._duck.execute(
+                        f"DESCRIBE SELECT * FROM read_parquet('{full_glob}', union_by_name=true)"
+                    ).fetchall()
+                    numeric_set = set(_PARTICIPANT_NUMERIC_COLS)
+                    select_parts = []
+                    for row in desc_rows:
+                        col_name = str(row[0])
+                        if col_name.strip().lower().startswith("unnamed:"):
+                            continue
+                        q_col = '"' + col_name.replace('"', '""') + '"'
+                        if col_name in numeric_set:
+                            select_parts.append(
+                                f"TRY_CAST(REPLACE(TRIM(CAST({q_col} AS VARCHAR)), ',', '') AS DOUBLE) AS {q_col}"
+                            )
+                        else:
+                            select_parts.append(q_col)
+                    proj = ", ".join(select_parts) if select_parts else "*"
+                    self._duck.execute(
+                        f"CREATE OR REPLACE VIEW {view_name} AS SELECT {proj} FROM read_parquet('{full_glob}', union_by_name=true);"
+                    )
+                    continue
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("Typed DuckDB view build failed for %s; falling back: %s", view_name, exc)
+            try:
                 self._duck.execute(
                     f"CREATE OR REPLACE VIEW {view_name} AS SELECT * FROM read_parquet('{full_glob}', union_by_name=true);"
                 )
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("DuckDB view registration skipped for %s (%s): %s", view_name, full_glob, exc)
 
     def sql(self, query: str) -> pd.DataFrame:
         """
         Run zero-copy analytical SQL directly across all Parquet datasets using DuckDB.
         Auto-registers views: `equities_nse`, `equities_bse`, `fo_nse`, `indices`, `financials`,
-        `shareholding`, `named_holders`, `actions_nse`, `actions_bse`, `mutual_funds`, `deals`.
+        `shareholding`, `named_holders`, `actions_nse`, `actions_bse`, `mutual_funds`, `deals`,
+        `sovereign_yield_curve`, `india_cpi`, `amfi_ter_map`, `scheme_holdings`,
+        `sec112a_fmv_2018`, `iv_surface`.
         """
         if not HAS_DUCKDB:
             raise RuntimeError("Install duckdb (`uv add duckdb`) to run zero-copy SQL queries over Parquet.")
         with self._lock:
             self._ensure_duck_locked()
             return self._duck.cursor().execute(query).df()
+
+
+    # ------------------------------------------------------------------
+    # Wave 6 Live Official Fetchers & Derived Builders
+    # ------------------------------------------------------------------
+
+    async def sync_sovereign_yield_curve(
+        self,
+        http_client: Any = None,
+        *,
+        as_of_date: date | None = None,
+        urls: Sequence[str] | None = None,
+    ) -> int:
+        """Sync official FBIL/RBI sovereign yield curve into `macro/sovereign_yield_curve.parquet`."""
+        from datalake.config import LakeConfig
+        from datalake.http_client import ResilientHTTPClient
+        from datalake.scrapers.macro import sync_sovereign_yield_curve as _sync_yc
+
+        cfg = LakeConfig(root_dir=self.root)
+        if http_client is not None:
+            rows = await _sync_yc(cfg, http_client, as_of_date=as_of_date, urls=urls)
+        else:
+            async with ResilientHTTPClient() as client:
+                rows = await _sync_yc(cfg, client, as_of_date=as_of_date, urls=urls)
+        if rows > 0:
+            self.reload()
+        return rows
+
+    async def sync_india_cpi(
+        self,
+        http_client: Any = None,
+        *,
+        urls: Sequence[str] | None = None,
+    ) -> int:
+        """Sync official MoSPI/RBI All-India Combined CPI into `macro/india_cpi.parquet`."""
+        from datalake.config import LakeConfig
+        from datalake.http_client import ResilientHTTPClient
+        from datalake.scrapers.macro import sync_india_cpi as _sync_cpi
+
+        cfg = LakeConfig(root_dir=self.root)
+        if http_client is not None:
+            rows = await _sync_cpi(cfg, http_client, urls=urls)
+        else:
+            async with ResilientHTTPClient() as client:
+                rows = await _sync_cpi(cfg, client, urls=urls)
+        if rows > 0:
+            self.reload()
+        return rows
+
+    async def sync_mwpl(
+        self,
+        http_client: Any = None,
+        *,
+        trade_date: date | None = None,
+        urls: Sequence[str] | None = None,
+    ) -> int:
+        """Sync official NSE F&O MWPL into `derivatives/fo_mwpl.parquet`."""
+        from datalake.config import LakeConfig
+        from datalake.http_client import ResilientHTTPClient
+        from datalake.scrapers.fo_eod import sync_fo_mwpl as _sync_mwpl
+
+        cfg = LakeConfig(root_dir=self.root)
+        if http_client is not None:
+            rows = await _sync_mwpl(cfg, http_client, trade_date=trade_date, urls=urls)
+        else:
+            async with ResilientHTTPClient() as client:
+                rows = await _sync_mwpl(cfg, client, trade_date=trade_date, urls=urls)
+        if rows > 0:
+            self.reload()
+        return rows
+
+    async def sync_rbi_wss(
+        self,
+        http_client: Any = None,
+        *,
+        as_of_date: date | None = None,
+        urls: Sequence[str] | None = None,
+    ) -> int:
+        """Sync official RBI WSS Forex Reserves & M3 into `macro/rbi_wss_macro.parquet`."""
+        from datalake.config import LakeConfig
+        from datalake.http_client import ResilientHTTPClient
+        from datalake.scrapers.macro import sync_rbi_wss_macro as _sync_wss
+
+        cfg = LakeConfig(root_dir=self.root)
+        if http_client is not None:
+            rows = await _sync_wss(cfg, http_client, as_of_date=as_of_date, urls=urls)
+        else:
+            async with ResilientHTTPClient() as client:
+                rows = await _sync_wss(cfg, client, as_of_date=as_of_date, urls=urls)
+        if rows > 0:
+            self.reload()
+        return rows
+
+    async def sync_amfi_ter_map(
+        self,
+        http_client: Any = None,
+        *,
+        as_of_date: date | None = None,
+        urls: Sequence[str] | None = None,
+    ) -> int:
+        """Sync official AMFI TER & Direct<->Regular map into `mutual_funds/amfi_ter_map.parquet`."""
+        from datalake.config import LakeConfig
+        from datalake.http_client import ResilientHTTPClient
+        from datalake.scrapers.funds_flows import sync_amfi_ter_map as _sync_ter
+
+        cfg = LakeConfig(root_dir=self.root)
+        if http_client is not None:
+            rows = await _sync_ter(cfg, http_client, as_of_date=as_of_date, urls=urls)
+        else:
+            async with ResilientHTTPClient() as client:
+                rows = await _sync_ter(cfg, client, as_of_date=as_of_date, urls=urls)
+        if rows > 0:
+            self.reload()
+        return rows
+
+    async def sync_scheme_holdings(
+        self,
+        sources: Sequence[dict[str, Any]],
+        disclosure_month: date | str,
+        http_client: Any = None,
+    ) -> int:
+        """Sync official AMC monthly portfolio disclosures into `mutual_funds/scheme_holdings_{YYYYMM}.parquet`."""
+        from datalake.config import LakeConfig
+        from datalake.http_client import ResilientHTTPClient
+        from datalake.scrapers.mf_holdings import sync_scheme_holdings as _sync_holdings
+
+        cfg = LakeConfig(root_dir=self.root)
+        if http_client is not None:
+            rows = await _sync_holdings(cfg, http_client, sources=sources, disclosure_month=disclosure_month)
+        else:
+            async with ResilientHTTPClient() as client:
+                rows = await _sync_holdings(cfg, client, sources=sources, disclosure_month=disclosure_month)
+        if rows > 0:
+            self.reload()
+        return rows
+
+    def build_sec112a_fmv_2018(self, *, trade_date: date = date(2018, 1, 31)) -> int:
+        """
+        Build official IT Act Section 112A 31-Jan-2018 grandfathering FMV Parquet
+        (`reference/sec112a_fmv_2018.parquet`) from local NSE & BSE equity Bhavcopies.
+        """
+        from datalake.scrapers.universe_actions import (
+            build_sec112a_fmv_2018 as _build_fmv,
+        )
+        from datalake.scrapers.universe_actions import (
+            write_sec112a_fmv_2018,
+        )
+
+        yr = trade_date.year
+        nse_path = self.root / "equities" / f"nse_cm_{yr}.parquet"
+        bse_path = self.root / "equities" / f"bse_cm_{yr}.parquet"
+
+        nse_df = read_table_safe(nse_path) if nse_path.exists() else pd.DataFrame()
+        bse_df = read_table_safe(bse_path) if bse_path.exists() else pd.DataFrame()
+        if nse_df.empty and bse_df.empty:
+            logger.warning("[Sec112A FMV 2018] No local %d NSE/BSE equity Parquets found under %s.", yr, self.root)
+            return 0
+
+        fmv_df = _build_fmv(nse_df, bse_df if not bse_df.empty else None, trade_date=trade_date)
+        if fmv_df.empty:
+            logger.warning("[Sec112A FMV 2018] Built 0 FMV rows for %s; existing Parquet preserved.", trade_date)
+            return 0
+
+        write_sec112a_fmv_2018(self.root, fmv_df)
+        self.reload()
+        return len(fmv_df)
+
+    def build_eod_iv_surface(
+        self,
+        *,
+        year: int | None = None,
+        risk_free_rate: float = 0.065,
+        exchanges: Sequence[str] = ("NSE", "BSE"),
+    ) -> int:
+        """
+        Build deterministic EOD ATM IV, 25-delta skew, PCR OI & Max Pain surface
+        (`derivatives/iv_surface_{year}.parquet`) from local NSE/BSE F&O Parquets.
+        """
+        import re
+
+        from datalake.scrapers.fo_eod import compute_eod_iv_surface, write_iv_surface
+
+        deriv_dir = self.root / "derivatives"
+        if not deriv_dir.exists():
+            logger.warning("[EOD IV Surface] Derivatives directory missing: %s", deriv_dir)
+            return 0
+
+        if year is not None:
+            years = [int(year)]
+        else:
+            found_years: set[int] = set()
+            for p in deriv_dir.glob("*_fo_*.parquet"):
+                m = re.search(r"_fo_(\d{4})\.parquet$", p.name)
+                if m:
+                    found_years.add(int(m.group(1)))
+            years = sorted(found_years)
+
+        total_rows = 0
+        for yr in years:
+            frames: list[pd.DataFrame] = []
+            for exch in exchanges:
+                p = deriv_dir / f"{exch.strip().lower()}_fo_{yr}.parquet"
+                if p.exists():
+                    df_ex = read_table_safe(p)
+                    if not df_ex.empty:
+                        frames.append(df_ex)
+            if not frames:
+                continue
+            fo_df = pd.concat(frames, ignore_index=True)
+            surface = compute_eod_iv_surface(fo_df, risk_free_rate=risk_free_rate)
+            if surface.empty:
+                continue
+            write_iv_surface(self.root, surface, year=yr)
+            total_rows += len(surface)
+
+        if total_rows > 0:
+            self.reload()
+        return total_rows
+
+    async def sync_wave6(
+        self,
+        http_client: Any = None,
+        *,
+        as_of_date: date | None = None,
+        mf_sources: Sequence[dict[str, Any]] | None = None,
+        disclosure_month: date | str | None = None,
+        iv_year: int | None = None,
+        risk_free_rate: float = 0.065,
+        fbil_urls: Sequence[str] | None = None,
+        cpi_urls: Sequence[str] | None = None,
+        ter_urls: Sequence[str] | None = None,
+    ) -> dict[str, int]:
+        """
+        Run all 6 Wave 6 official live syncs and local derived builds with fail-closed
+        isolation so one unavailable official endpoint never aborts the remaining datasets.
+        """
+        from datalake.config import today_ist
+        from datalake.http_client import ResilientHTTPClient
+
+        async def _run_all(client: Any) -> dict[str, int]:
+            counts: dict[str, int] = {
+                "sovereign_yield_curve": 0,
+                "india_cpi": 0,
+                "amfi_ter_map": 0,
+                "scheme_holdings": 0,
+                "sec112a_fmv_2018": 0,
+                "iv_surface": 0,
+            }
+            try:
+                counts["sovereign_yield_curve"] = await self.sync_sovereign_yield_curve(
+                    client, as_of_date=as_of_date, urls=fbil_urls
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("[Wave 6] sovereign_yield_curve failed: %s", exc)
+
+            try:
+                counts["india_cpi"] = await self.sync_india_cpi(client, urls=cpi_urls)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("[Wave 6] india_cpi failed: %s", exc)
+
+            try:
+                counts["amfi_ter_map"] = await self.sync_amfi_ter_map(
+                    client, as_of_date=as_of_date, urls=ter_urls
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("[Wave 6] amfi_ter_map failed: %s", exc)
+
+            if mf_sources:
+                try:
+                    counts["scheme_holdings"] = await self.sync_scheme_holdings(
+                        mf_sources,
+                        disclosure_month=disclosure_month or today_ist(),
+                        http_client=client,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("[Wave 6] scheme_holdings failed: %s", exc)
+
+            try:
+                counts["sec112a_fmv_2018"] = self.build_sec112a_fmv_2018()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("[Wave 6] sec112a_fmv_2018 failed: %s", exc)
+
+            try:
+                counts["iv_surface"] = self.build_eod_iv_surface(
+                    year=iv_year, risk_free_rate=risk_free_rate
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("[Wave 6] iv_surface failed: %s", exc)
+
+            return counts
+
+        if http_client is not None:
+            return await _run_all(http_client)
+        async with ResilientHTTPClient() as client:
+            return await _run_all(client)
 
 
 class LakeTicker:
@@ -2580,3 +2956,5 @@ class LakeTicker:
         except Exception as exc:
             logger.debug("Fast-info screener lookup failed for %s: %s", self.identity.symbol, exc)
         return SimpleNamespace(**res)
+
+LakeEngine = UnifiedLakeEngine

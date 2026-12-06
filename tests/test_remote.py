@@ -2,6 +2,7 @@ import io
 import tempfile
 import unittest
 from pathlib import Path
+
 import pandas as pd
 import pyarrow.parquet as pq
 

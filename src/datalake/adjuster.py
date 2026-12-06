@@ -162,8 +162,7 @@ class OHLCVAdjuster:
         primary = pd.DataFrame(columns=cols)
 
         key = str(symbol_or_scrip).strip().upper()
-        if key.endswith(".0"):
-            key = key[:-2]
+        key = key.removesuffix(".0")
 
         sub = pd.DataFrame()
         if exch == "NSE":

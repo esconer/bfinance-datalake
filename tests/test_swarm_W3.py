@@ -88,7 +88,7 @@ def test_engine_trading_days_weekend_filter_both_ways(tmp_path):
 
     with_weekends = eng.trading_days(start=start, end=end, include_weekends=True)
     assert _dates(with_weekends) == set(INDEX_DATES)
-    assert WEEKEND_DATES <= _dates(with_weekends)
+    assert _dates(with_weekends) >= WEEKEND_DATES
 
 
 def test_remote_trading_days_weekend_filter_both_ways(tmp_path):

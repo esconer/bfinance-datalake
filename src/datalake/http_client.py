@@ -8,6 +8,10 @@ import posixpath
 import urllib.parse
 import zipfile
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from typing import Self
 
 try:
     import httpx
@@ -173,7 +177,7 @@ class ResilientHTTPClient:
         if self.curl_session is not None:
             await self.curl_session.close()
 
-    async def __aenter__(self) -> "ResilientHTTPClient":
+    async def __aenter__(self) -> Self:
         return self
 
     async def __aexit__(self, *args) -> None:
@@ -207,11 +211,9 @@ class ResilientHTTPClient:
         last_exc: Exception | None = None
         for attempt in range(retries):
             try:
-                if prime_nse or "www.nseindia.com" in url:
-                    if not self._nse_primed:
+                if (prime_nse or "www.nseindia.com" in url) and not self._nse_primed:
                         await self._prime_host("nse")
-                if prime_bse or "api.bseindia.com" in url:
-                    if not self._bse_primed:
+                if (prime_bse or "api.bseindia.com" in url) and not self._bse_primed:
                         await self._prime_host("bse")
 
                 req_headers = self._align_headers(base_headers)
@@ -436,8 +438,7 @@ class ResilientHTTPClient:
         last_exc: Exception | None = None
         for attempt in range(retries):
             try:
-                if prime_nifty or "niftyindices.com" in url:
-                    if not self._nifty_primed:
+                if (prime_nifty or "niftyindices.com" in url) and not self._nifty_primed:
                         await self._prime_host("nifty")
 
                 req_headers = self._align_headers(base_headers)

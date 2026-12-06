@@ -87,9 +87,7 @@ def is_debt_instrument(
     # 4. Fallback ticker & instrument-name patterns when ISIN/Series are missing or generic
     if sym and _DEBT_SYMBOL_RE.match(sym):
         return True
-    if nm and _DEBT_NAME_RE.search(nm):
-        return True
-    return False
+    return bool(nm and _DEBT_NAME_RE.search(nm))
 
 
 def filter_equity_only(

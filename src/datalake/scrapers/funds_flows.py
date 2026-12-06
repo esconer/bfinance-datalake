@@ -2,12 +2,17 @@ from __future__ import annotations
 
 import asyncio
 import calendar
+import inspect
 import io
 import json
 import logging
 import math
 import re
+from collections.abc import Sequence
 from datetime import date, timedelta
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
 
 import numpy as np
 import pandas as pd
@@ -15,7 +20,7 @@ import pandas as pd
 from datalake.config import LakeConfig, is_unofficial_fallback_enabled, today_ist
 from datalake.http_client import ARCHIVE_HEADERS, ResilientHTTPClient
 from datalake.state import StateStore
-from datalake.storage import upsert_parquet_partition
+from datalake.storage import parse_indian_date, upsert_parquet_partition, write_parquet_atomic
 
 logger = logging.getLogger("datalake.funds_flows")
 
@@ -64,7 +69,7 @@ class FundsAndFlowsScraper:
                         used_url = url
                         raw_content = resp.content
                         break
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 logger.debug("[AMFI Mirror %s] %s", url, exc)
 
         # Weekend maintenance failover: optional api.mfapi.in fallback (strictly opt-in)
@@ -135,7 +140,7 @@ class FundsAndFlowsScraper:
                 frames.append(
                     sdf[["SchemeCode", "SchemeName", "AMC", "Category", "ISINGrowth", "ISINReinvest", "NAV", "Date"]]
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 logger.debug("[MFapi %s] %s", code, exc)
 
         if not frames:
@@ -181,7 +186,7 @@ class FundsAndFlowsScraper:
                     df = self._parse_amfi_text(resp.text)
                     await asyncio.sleep(0.3)
                     return key, df, resp.content, None
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001
                     return key, pd.DataFrame(), None, exc
 
         for chunk_start in range(0, len(pending_windows), 6):
@@ -318,7 +323,7 @@ class FundsAndFlowsScraper:
         for ch in chunks:
             try:
                 decoded_parts.append(json.loads(f'"{ch}"'))
-            except Exception:
+            except Exception:  # noqa: BLE001
                 decoded_parts.append(ch)
         haystack = "".join(decoded_parts) if decoded_parts else raw_html
         if '"monthlyData":' not in haystack and '"monthlyData":' in raw_html:
@@ -331,7 +336,7 @@ class FundsAndFlowsScraper:
         try:
             decoder = json.JSONDecoder()
             monthly_data, _ = decoder.raw_decode(haystack, m.end())
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             logger.warning("[AMFI Monthly AUM] Failed to decode monthlyData JSON: %s", exc)
             return []
 
@@ -429,7 +434,7 @@ class FundsAndFlowsScraper:
             tables = pd.read_html(io.BytesIO(raw_bytes))
             if tables:
                 t = max(tables, key=len)
-                return [list(t.columns)] + t.values.tolist()
+                return [list(t.columns), *t.values.tolist()]
 
         raise ValueError(f"Unsupported AMFI workbook format (magic={raw_bytes[:8].hex()})")
 
@@ -629,7 +634,7 @@ class FundsAndFlowsScraper:
                         return entry, pd.DataFrame(), None, f"HTTP {wb_resp.status_code}"
                     df = self._parse_amfi_monthly_workbook(wb_resp.content, entry["year"], entry["month"], url)
                     return entry, df, wb_resp.content, None
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001
                     return entry, pd.DataFrame(), None, exc
 
         results = await asyncio.gather(*[_fetch_month(e) for e in pending])
@@ -732,7 +737,7 @@ class FundsAndFlowsScraper:
                                 ).replace([np.inf, -np.inf], np.nan)
                         df["Date"] = pd.Timestamp(d)
                         return d, df, resp.content, url, None
-                    except Exception as exc:
+                    except Exception as exc:  # noqa: BLE001
                         return d, None, None, url, exc
 
             for chunk_start in range(0, len(pending), 22):
@@ -762,3 +767,457 @@ class FundsAndFlowsScraper:
                     )
                     for key, r_cnt, raw_b, s_url in ok_records:
                         self.state.record(dataset, key, "OK", r_cnt, raw_b, s_url)
+
+
+AMFI_TER_MAP_COLS: list[str] = [
+    "as_of_date",
+    "scheme_code",
+    "scheme_name",
+    "amc",
+    "category",
+    "plan_type",
+    "option_type",
+    "isin_growth",
+    "regular_ter_pct",
+    "direct_ter_pct",
+    "paired_scheme_code",
+    "ter_spread_pct",
+]
+
+_PLAN_OPTION_STRIP_RE = re.compile(
+    r"\b(?:direct\s+plan|regular\s+plan|direct|regular|growth\s+option|growth|"
+    r"idcw\s+option|idcw|dividend\s+option|dividend|payout|reinvestment|reinvest|"
+    r"bonus|option|plan)\b",
+    re.IGNORECASE,
+)
+
+
+def _empty_amfi_ter_df() -> pd.DataFrame:
+    df = pd.DataFrame(columns=AMFI_TER_MAP_COLS)
+    df["as_of_date"] = pd.to_datetime(df["as_of_date"])
+    for col in ("regular_ter_pct", "direct_ter_pct", "ter_spread_pct"):
+        df[col] = df[col].astype("float64")
+    return df
+
+
+def _find_ter_col(columns: list[str], candidates: tuple[str, ...]) -> str | None:
+    norm_map = {re.sub(r"\s+", " ", str(c)).strip().lower(): c for c in columns}
+    for cand in candidates:
+        if cand in norm_map:
+            return norm_map[cand]
+    for cand in candidates:
+        if cand == "ter":
+            ter_pat = re.compile(r"\bter\b")
+            for norm_name, orig in norm_map.items():
+                if ter_pat.search(norm_name):
+                    return orig
+        else:
+            for norm_name, orig in norm_map.items():
+                if cand in norm_name:
+                    return orig
+    return None
+
+
+def _clean_ter_float(val: object) -> float:
+    if val is None or val is pd.NA or isinstance(val, bool):
+        return float("nan")
+    if isinstance(val, (int, float, np.number)):
+        f = float(val)
+        return f if math.isfinite(f) else float("nan")
+    s = str(val).strip().replace("%", "").replace(",", "")
+    if not s or s.lower() in ("-", "--", "na", "n/a", "nil", "none", "nan"):
+        return float("nan")
+    try:
+        f = float(s)
+        return f if math.isfinite(f) else float("nan")
+    except ValueError:
+        return float("nan")
+
+
+def _clean_scheme_code(val: object) -> str:
+    if val is None or val is pd.NA:
+        return ""
+    if isinstance(val, (int, np.integer)):
+        return str(int(val))
+    if isinstance(val, (float, np.floating)):
+        if math.isfinite(float(val)) and float(val).is_integer():
+            return str(int(val))
+        return ""
+    s = str(val).strip()
+    if s.endswith(".0") and s[:-2].isdigit():
+        return s[:-2]
+    return s
+
+
+def _infer_plan_type(explicit: object, scheme_name: str) -> str:
+    raw = str(explicit or "").strip().lower()
+    if "direct" in raw:
+        return "DIRECT"
+    if "regular" in raw:
+        return "REGULAR"
+    return "DIRECT" if "direct" in scheme_name.lower() else "REGULAR"
+
+
+def _infer_option_type(explicit: object, scheme_name: str) -> str:
+    raw = str(explicit or "").strip().lower()
+    haystack = raw or scheme_name.lower()
+    if any(kw in haystack for kw in ("idcw", "dividend", "div ", "payout", "reinvest", "bonus")):
+        return "IDCW"
+    return "GROWTH"
+
+
+def _canonical_scheme_stem(scheme_name: str) -> str:
+    stripped = _PLAN_OPTION_STRIP_RE.sub(" ", scheme_name.lower())
+    stripped = re.sub(r"[^a-z0-9]+", " ", stripped)
+    return re.sub(r"\s+", " ", stripped).strip()
+
+
+def parse_amfi_ter_csv(
+    csv_text: str,
+    *,
+    as_of_date: date | str | None = None,
+) -> pd.DataFrame:
+    """
+    Parse official AMFI TER disclosure CSV into exact columns:
+    `as_of_date`, `scheme_code`, `scheme_name`, `amc`, `category`, `plan_type`,
+    `option_type`, `isin_growth`, `regular_ter_pct`, `direct_ter_pct`,
+    `paired_scheme_code`, `ter_spread_pct`.
+    Auto-pairs Direct and Regular rows of the same underlying scheme + AMC + option_type
+    and computes `ter_spread_pct = regular_ter_pct - direct_ter_pct`.
+    """
+    if not csv_text or csv_text.lstrip().startswith("<"):
+        return _empty_amfi_ter_df()
+    try:
+        raw = pd.read_csv(io.StringIO(csv_text), on_bad_lines="skip")
+    except (ValueError, pd.errors.ParserError, pd.errors.EmptyDataError):
+        return _empty_amfi_ter_df()
+    if raw.empty or raw.shape[1] < 2:
+        return _empty_amfi_ter_df()
+
+    raw.columns = [str(c).strip() for c in raw.columns]
+    cols = list(raw.columns)
+
+    code_col = _find_ter_col(cols, ("scheme_code", "scheme code", "amfi code", "code"))
+    name_col = _find_ter_col(cols, ("scheme_name", "scheme name", "nav name", "scheme"))
+    amc_col = _find_ter_col(cols, ("amc", "mutual fund name", "fund house", "amc name"))
+    cat_col = _find_ter_col(cols, ("category", "scheme category", "scheme_category"))
+    plan_col = _find_ter_col(cols, ("plan_type", "plan type", "plan"))
+    opt_col = _find_ter_col(cols, ("option_type", "option type", "option"))
+    isin_col = _find_ter_col(cols, ("isin_growth", "isin growth", "isin div payout/ isin growth", "isin"))
+    reg_ter_col = _find_ter_col(
+        cols,
+        ("regular_ter_pct", "regular plan - total ter (%)", "regular ter (%)", "regular ter", "regular plan total ter"),
+    )
+    dir_ter_col = _find_ter_col(
+        cols,
+        ("direct_ter_pct", "direct plan - total ter (%)", "direct ter (%)", "direct ter", "direct plan total ter"),
+    )
+    gen_ter_col = _find_ter_col(cols, ("total ter (%)", "total ter", "ter (%)", "ter_pct", "ter"))
+    date_col = _find_ter_col(cols, ("as_of_date", "as of date", "ter date", "date"))
+
+    if code_col is None or name_col is None:
+        return _empty_amfi_ter_df()
+
+    explicit_dt: pd.Timestamp | None = None
+    if as_of_date is not None:
+        parsed_explicit = pd.to_datetime(as_of_date, errors="coerce")
+        if pd.notna(parsed_explicit):
+            explicit_dt = parsed_explicit.normalize()
+    default_dt = pd.Timestamp(today_ist()).normalize()
+
+    rows: list[dict[str, object]] = []
+    for row in raw.itertuples(index=False):
+        rd = dict(zip(cols, row))
+        sc = _clean_scheme_code(rd.get(code_col))
+        sname = re.sub(r"\s+", " ", str(rd.get(name_col) or "")).strip()
+        if not sc or not sname:
+            continue
+
+        amc_val = re.sub(r"\s+", " ", str(rd.get(amc_col) or "")).strip() if amc_col else ""
+        cat_val = re.sub(r"\s+", " ", str(rd.get(cat_col) or "")).strip() if cat_col else ""
+        plan_type = _infer_plan_type(rd.get(plan_col) if plan_col else None, sname)
+        option_type = _infer_option_type(rd.get(opt_col) if opt_col else None, sname)
+
+        raw_isin = str(rd.get(isin_col) or "").strip().upper() if isin_col else ""
+        isin_val = None if (not raw_isin or raw_isin in ("-", "--", "NA", "N/A", "NONE", "NAN")) else raw_isin
+
+        if explicit_dt is not None:
+            row_dt = explicit_dt
+        elif date_col is not None:
+            dt_parsed = parse_indian_date(rd.get(date_col))
+            row_dt = dt_parsed if pd.notna(dt_parsed) else default_dt
+        else:
+            row_dt = default_dt
+
+        reg_ter = _clean_ter_float(rd.get(reg_ter_col)) if reg_ter_col else float("nan")
+        dir_ter = _clean_ter_float(rd.get(dir_ter_col)) if dir_ter_col else float("nan")
+
+        if gen_ter_col is not None and gen_ter_col not in (reg_ter_col, dir_ter_col):
+            gen_ter = _clean_ter_float(rd.get(gen_ter_col))
+            if math.isfinite(gen_ter):
+                if plan_type == "DIRECT" and not math.isfinite(dir_ter):
+                    dir_ter = gen_ter
+                elif plan_type == "REGULAR" and not math.isfinite(reg_ter):
+                    reg_ter = gen_ter
+
+        rows.append({
+            "as_of_date": row_dt,
+            "scheme_code": sc,
+            "scheme_name": sname,
+            "amc": amc_val,
+            "category": cat_val,
+            "plan_type": plan_type,
+            "option_type": option_type,
+            "isin_growth": isin_val,
+            "regular_ter_pct": reg_ter,
+            "direct_ter_pct": dir_ter,
+            "paired_scheme_code": None,
+            "ter_spread_pct": float("nan"),
+            "_pair_key": (row_dt, amc_val.lower(), _canonical_scheme_stem(sname), option_type),
+        })
+
+    if not rows:
+        return _empty_amfi_ter_df()
+
+    # Auto-pair Direct & Regular rows on (as_of_date, amc, underlying_scheme_stem, option_type)
+    groups: dict[tuple[object, ...], dict[str, list[int]]] = {}
+    for idx, rec in enumerate(rows):
+        key = rec["_pair_key"]
+        bucket = groups.setdefault(key, {"DIRECT": [], "REGULAR": []})
+        bucket[str(rec["plan_type"])].append(idx)
+
+    for bucket in groups.values():
+        if bucket["DIRECT"] and bucket["REGULAR"]:
+            d_idx = bucket["DIRECT"][0]
+            r_idx = bucket["REGULAR"][0]
+            d_rec = rows[d_idx]
+            r_rec = rows[r_idx]
+            d_code = str(d_rec["scheme_code"])
+            r_code = str(r_rec["scheme_code"])
+            d_ter = float(d_rec["direct_ter_pct"])
+            r_ter = float(r_rec["regular_ter_pct"])
+
+            for idx in bucket["DIRECT"]:
+                rows[idx]["paired_scheme_code"] = r_code
+                if not math.isfinite(float(rows[idx]["regular_ter_pct"])):
+                    rows[idx]["regular_ter_pct"] = r_ter
+            for idx in bucket["REGULAR"]:
+                rows[idx]["paired_scheme_code"] = d_code
+                if not math.isfinite(float(rows[idx]["direct_ter_pct"])):
+                    rows[idx]["direct_ter_pct"] = d_ter
+
+    for rec in rows:
+        reg_v = float(rec["regular_ter_pct"])
+        dir_v = float(rec["direct_ter_pct"])
+        rec["ter_spread_pct"] = (reg_v - dir_v) if (math.isfinite(reg_v) and math.isfinite(dir_v)) else float("nan")
+        rec.pop("_pair_key", None)
+
+    out = pd.DataFrame(rows, columns=AMFI_TER_MAP_COLS)
+    out["as_of_date"] = pd.to_datetime(out["as_of_date"]).dt.normalize()
+    for col in ("regular_ter_pct", "direct_ter_pct", "ter_spread_pct"):
+        out[col] = pd.to_numeric(out[col], errors="coerce").astype("float64")
+    return (
+        out.drop_duplicates(subset=["as_of_date", "scheme_code"], keep="last")
+        .sort_values(["as_of_date", "scheme_code"])
+        .reset_index(drop=True)
+    )
+
+
+def write_amfi_ter_map(lake_root: Path, df: pd.DataFrame) -> Path:
+    """Atomically upsert AMFI TER & Direct<->Regular scheme map into `mutual_funds/amfi_ter_map.parquet` keyed on `["as_of_date", "scheme_code"]`."""
+    target = Path(lake_root) / "mutual_funds" / "amfi_ter_map.parquet"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if df is None or df.empty:
+        if not target.exists():
+            write_parquet_atomic(_empty_amfi_ter_df(), target)
+        return target
+
+    out = df[AMFI_TER_MAP_COLS].copy()
+    out["as_of_date"] = pd.to_datetime(out["as_of_date"]).dt.normalize()
+    for col in ("regular_ter_pct", "direct_ter_pct", "ter_spread_pct"):
+        out[col] = pd.to_numeric(out[col], errors="coerce").astype("float64")
+
+    upsert_parquet_partition(
+        out,
+        target,
+        dedup_cols=["as_of_date", "scheme_code"],
+        sort_cols=["as_of_date", "scheme_code"],
+    )
+    return target
+
+
+AMFI_TER_URLS: tuple[str, ...] = (
+    "https://www.amfiindia.com/spages/TER_Of_MF_Schemes.csv",
+    "https://portal.amfiindia.com/spages/TER_Of_MF_Schemes.csv",
+    "https://www.amfiindia.com/spages/TER_Of_MF_Schemes.xls",
+    "https://portal.amfiindia.com/spages/TER_Of_MF_Schemes.xlsx",
+)
+
+
+async def _http_get_amfi_ter(
+    http_client: Any,
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    timeout: float = 45.0,
+) -> Any:
+    """Invoke `http_client.get(...)` supporting both async ResilientHTTPClient and test stubs."""
+    req_headers = headers or ARCHIVE_HEADERS
+    try:
+        res = http_client.get(url, headers=req_headers, timeout=timeout, fallback_proxy=False)
+    except TypeError:
+        try:
+            res = http_client.get(url, headers=req_headers, timeout=timeout)
+        except TypeError:
+            res = http_client.get(url)
+    if inspect.isawaitable(res):
+        return await res
+    return res
+
+
+def _ter_bytes_to_csv_text(raw_bytes: bytes) -> str:
+    """Decode AMFI TER payload bytes (CSV, XLSX, XLS, or HTML-table-disguised-as-XLS) into CSV text."""
+    if not raw_bytes:
+        return ""
+
+    # OOXML (.xlsx)
+    if raw_bytes[:4] == b"PK\x03\x04":
+        try:
+            raw_df = pd.read_excel(io.BytesIO(raw_bytes), engine="openpyxl", header=None)
+            return _normalize_ter_excel_frame(raw_df)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[AMFI TER] Failed to parse XLSX workbook: %s", exc)
+            return ""
+
+    # Legacy OLE2 BIFF8 (.xls)
+    if raw_bytes[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
+        try:
+            raw_df = pd.read_excel(io.BytesIO(raw_bytes), engine="xlrd", header=None)
+            return _normalize_ter_excel_frame(raw_df)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[AMFI TER] Failed to parse XLS workbook: %s", exc)
+            return ""
+
+    head = raw_bytes.lstrip()[:128].lower()
+    if head.startswith((b"<html", b"<!doctype", b"<table", b"<?xml")):
+        # Only parse HTML if it actually contains a table with scheme/TER headers; reject error pages.
+        if b"<table" not in raw_bytes.lower():
+            return ""
+        try:
+            tables = pd.read_html(io.BytesIO(raw_bytes))
+            for tbl in tables:
+                cols_joined = " ".join(str(c).lower() for c in tbl.columns)
+                if "scheme" in cols_joined and ("ter" in cols_joined or "code" in cols_joined):
+                    return tbl.to_csv(index=False)
+            return ""
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[AMFI TER] Failed to parse HTML table payload: %s", exc)
+            return ""
+
+    try:
+        return raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return raw_bytes.decode("cp1252", errors="replace")
+
+
+def _normalize_ter_excel_frame(raw_df: pd.DataFrame) -> str:
+    """Locate header row in an AMFI TER Excel sheet and serialize to CSV text."""
+    if raw_df is None or raw_df.empty:
+        return ""
+    header_idx = 0
+    for idx in range(min(15, len(raw_df))):
+        row_str = " ".join(("" if pd.isna(v) else str(v).strip().lower()) for v in raw_df.iloc[idx].tolist())
+        if "scheme" in row_str and ("ter" in row_str or "code" in row_str):
+            header_idx = idx
+            break
+    cols = [("" if pd.isna(v) else str(v).strip()) for v in raw_df.iloc[header_idx].tolist()]
+    body = raw_df.iloc[header_idx + 1 :].copy()
+    body.columns = cols
+    body = body.dropna(how="all")
+    if body.empty:
+        return ""
+    return body.to_csv(index=False)
+
+
+OFFICIAL_AMFI_DOMAINS: tuple[str, ...] = ("amfiindia.com",)
+
+
+def is_official_amfi_url(url: str) -> bool:
+    """Return True strictly when `url` is an https:// URL hosted on an official AMFI domain (`amfiindia.com`)."""
+    parsed = urlparse(str(url or "").strip())
+    if parsed.scheme.lower() != "https":
+        return False
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return False
+    return any(host == dom or host.endswith(f".{dom}") for dom in OFFICIAL_AMFI_DOMAINS)
+
+
+async def fetch_amfi_ter_map(
+    http_client: Any,
+    *,
+    as_of_date: date | None = None,
+    urls: Sequence[str] | None = None,
+) -> pd.DataFrame:
+    """
+    Fetch official AMFI TER of Mutual Fund Schemes CSV/XLS/XLSX from `amfiindia.com` /
+    `portal.amfiindia.com`, parse via `parse_amfi_ter_csv()` (including Direct/Regular
+    pairing and `ter_spread_pct`), and return standardized `AMFI_TER_MAP_COLS`.
+    Fails closed by returning an empty DataFrame on HTTP/network/parse errors without raising.
+    """
+    candidate_urls = list(urls) if urls is not None else list(AMFI_TER_URLS)
+
+    for url in candidate_urls:
+        if not is_official_amfi_url(url):
+            raise ValueError(
+                f"Unofficial AMFI TER URL rejected ({url!r}); only official https:// amfiindia.com domains are permitted."
+            )
+
+    for url in candidate_urls:
+        try:
+            resp = await _http_get_amfi_ter(http_client, url, headers=ARCHIVE_HEADERS, timeout=45.0)
+            status = int(getattr(resp, "status_code", 0) or 0)
+            if status != 200:
+                logger.warning("[AMFI TER] HTTP %s from %s", status, url)
+                continue
+            raw_bytes = getattr(resp, "content", None)
+            if not isinstance(raw_bytes, (bytes, bytearray)):
+                text = getattr(resp, "text", "")
+                raw_bytes = text.encode("utf-8") if isinstance(text, str) else b""
+            else:
+                raw_bytes = bytes(raw_bytes)
+            if not raw_bytes:
+                logger.warning("[AMFI TER] Empty payload from %s", url)
+                continue
+            csv_text = _ter_bytes_to_csv_text(raw_bytes)
+            if not csv_text:
+                logger.warning("[AMFI TER] Could not decode payload from %s", url)
+                continue
+            parsed = parse_amfi_ter_csv(csv_text, as_of_date=as_of_date)
+            if not parsed.empty:
+                return parsed
+            logger.warning("[AMFI TER] Parsed 0 valid rows from %s", url)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[AMFI TER] Fetch failed for %s: %s", url, exc)
+
+    return _empty_amfi_ter_df()
+
+
+async def sync_amfi_ter_map(
+    cfg: LakeConfig | Path,
+    http_client: Any,
+    *,
+    as_of_date: date | None = None,
+    urls: Sequence[str] | None = None,
+) -> int:
+    """
+    Fetch official AMFI TER map and upsert atomically into `mutual_funds/amfi_ter_map.parquet`.
+    Returns row count written (0 on failure, never wiping existing Parquet).
+    """
+    root_dir = cfg.root_dir if isinstance(cfg, LakeConfig) else Path(cfg)
+    df = await fetch_amfi_ter_map(http_client, as_of_date=as_of_date, urls=urls)
+    if df.empty:
+        logger.warning("[AMFI TER] No rows fetched; existing Parquet preserved.")
+        return 0
+    write_amfi_ter_map(root_dir, df)
+    return len(df)

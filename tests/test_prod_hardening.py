@@ -77,7 +77,7 @@ def test_ci_workflow_valid_and_covers_matrix_and_checks() -> None:
     assert ci_path.is_file()
     raw = ci_path.read_text(encoding="utf-8")
     assert "pytest -q" in raw
-    assert "ruff check --select E9,F,B023 src tests" in raw
+    assert "ruff check src tests" in raw
     assert "3.11" in raw and "3.12" in raw
     assert "pull_request:" in raw and "push:" in raw
     try:
@@ -85,7 +85,7 @@ def test_ci_workflow_valid_and_covers_matrix_and_checks() -> None:
 
         parsed = yaml.safe_load(raw)
         assert isinstance(parsed, dict)
-        assert "jobs" in parsed and parsed["jobs"]
+        assert parsed.get("jobs")
     except ImportError:
         pass
 

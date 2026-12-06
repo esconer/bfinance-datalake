@@ -35,7 +35,8 @@ import json
 import os
 import tempfile
 import time
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 import pandas as pd
 
@@ -47,7 +48,7 @@ TAG = "datalake-latest"
 TEST_SYMBOLS = ["RELIANCE", "TCS", "HDFCBANK", "INFY", "WIPRO"]
 
 
-def format_bytes(num_bytes: int | float) -> str:
+def format_bytes(num_bytes: float) -> str:
     """Format bytes into human-readable B, KB, or MB."""
     if num_bytes < 1024:
         return f"{num_bytes:.0f} B"
@@ -107,7 +108,7 @@ class TrackedRemoteClient:
         duckdb_bytes = 0
         if os.path.exists(prof_path):
             try:
-                with open(prof_path, "r", encoding="utf-8") as f:
+                with open(prof_path, encoding="utf-8") as f:
                     prof = json.load(f)
                     duckdb_bytes = prof.get("io", {}).get("total_bytes_read", 0)
                 os.remove(prof_path)
